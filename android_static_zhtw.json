@@ -660,14 +660,14 @@
         "desc": "請確認這個app可以檢查SSL的證書是否仍然有效.如果不能正確的檢查，他可能會讓自我簽名、過期的或是不一樣的CN certificates的SSL連線.\n這個app沒有檢查SSL的證書是否仍然有效.他會讓自我簽名、過期的或是不一樣的CN certificates的SSL連線.\n這是一個嚴重的威脅會允許攻擊者在你不知道的狀況下使用中間人攻擊.\n如果你在傳送使用者的帳號或密碼等等的敏感性資料，這是有可能會洩漏的."
     },
     "AS-lab068": {
-        "title": "是否正確實作使用者生物辨識身分鑑別 (Biometric API)",
-        "mas": "",
+        "title": "使用者身分鑑別機制檢查",
+        "mas": "4.1.4.1.1",
         "mast": "",
-        "real_mstg": "MSTG-AUTH-7|MSTG-AUTH-10|MSTG-NETWORK-5",
-        "owasp_mobile": "M4",
-        "level": "CRITICAL",
+        "real_mstg": "MASVS-AUTH-1",
+        "owasp_mobile": "M3",
+        "level": "WARNING",
         "cve": "",
-        "desc": "使用者身分鑑別是一種確保使用者身分的方法，透過使用者身分鑑別，可以確保使用者的身分，並且確保使用者的資料不會被其他人存取。使用者身分鑑別的方法有很多種，例如：密碼、生物識別、指紋、人臉辨識等等。\n在 Android 中，可以使用 Biometric API 來實作生物識別，但是要注意，如果沒有正確實作，則會有安全性的問題。\n請確認在使用交易資源前，是否有正確實作生物辨識身分鑑別\n參考: \n(1) https: //android-developers.googleblog.com/2019/10/one-biometric-api-over-all-android.html\n(2) https: //developer.android.com/training/sign-in/biometric-auth"
+        "desc": "App 沒有確認使用者身分的機制，拿到手機的人就能使用 App 的功能與資料。\n\n判定：App 自己的程式碼有呼叫生物辨識、裝置鎖驗證、登入 SDK 或 OTP（往上追 4 層要追得到 App 自己的程式碼），或有自己的登入畫面（帳號加密碼欄位，或畫面名稱含 login），即符合。程式碼看得到，但都找不到，即不符合。只有名稱含 login 的畫面、追不到 App 程式碼的鑑別呼叫、SDK 的密碼視窗，或看不到 App 程式碼的，列為 Not evaluated。\n\n修正：提供帳號密碼、生物辨識或 OTP 等登入機制，使用者通過驗證後才能使用 App 的功能與資料。\n\n限制：網頁登入、自製安全鍵盤、只在伺服器端驗證者看不到；無法確認使用者實際在哪個時間點被要求鑑別。\n\n參考: https://mas.owasp.org/MASVS/controls/MASVS-AUTH-1/ | https://developer.android.com/identity/sign-in/biometric-auth"
     },
     "AS-lab069": {
         "title": "Overlay Attack (Tapjacking) 覆蓋攻擊防護檢測",

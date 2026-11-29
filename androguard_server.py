@@ -1828,6 +1828,29 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
                                  code_evidence, api_evidence, keep, reason=reason, review=review,
                                  verdict="NOT_EVALUATED" if reason else "WARNING")
 
+    # 4.1.4.1.1 — 使用者身分鑑別機制
+    @app.route('/androguard/lab_068', methods=['GET'])
+    def detect_lab_068():
+        """
+        風險: App 沒有確認使用者身分的機制, 拿到手機的人就能使用 App 的功能與資料。
+        檢測: 生物辨識 / 裝置鎖驗證 / 登入 SDK / OTP 的 API 呼叫, 往上追 4 層要追得到 App 自己的程式碼才算;
+              App 自己的登入畫面 (帳號 + 密碼欄位, 或畫面名稱含 login) 或登入程式碼設定的密碼欄位也算。
+        結果: 找到 -> PASS; 只有線索 (名稱含 login 的 Activity、追不到 App 程式碼的鑑別 API、SDK 的密碼視窗) 或看不到 App 程式碼 -> NOT_EVALUATED;
+              看得到 App 程式碼且都沒有 -> WARNING。
+        限制: 網頁登入 (WebView / 瀏覽器)、自製安全鍵盤、只在伺服器端驗證者看不到; 無法確認使用者實際在哪個時間點被要求鑑別。
+        """
+        mechanisms, clues = find_auth_mechanisms(a, dx)
+        if mechanisms:
+            verdict, reason = "PASS", "authentication mechanism found"
+        elif app_code_hidden(a, dx):
+            verdict, reason = "NOT_EVALUATED", "app code not visible (packed?)"
+        elif clues:
+            verdict, reason = "NOT_EVALUATED", "only possible login clues found; the authentication mechanism cannot be identified"
+        else:
+            verdict, reason = "WARNING", "no authentication mechanism found"
+        return jsonify({"verdict": verdict, "reason": reason, "has_finding": verdict != "PASS",
+                        "mechanisms": mechanisms, "clues": clues})
+
     @app.route('/androguard/lab_069', methods=['GET'])
     def detect_lab_069():
         """
@@ -7016,6 +7039,183 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
         """拿掉儲存結果中的 method 物件 (無法轉 JSON)
         使用: lab_086, lab_087"""
         return [{k: v for k, v in s.items() if k != "method"} for s in items]
+
+    # ---- 身分鑑別 ----
+
+    # 鑑別 API: (說明, class, method regex); setUserAuthenticationRequired 只是金鑰設定, 不算
+    # 使用: lab_068 (透過 find_auth_mechanisms)
+    AUTH_APIS = [
+        ("biometric (androidx BiometricPrompt)", "Landroidx/biometric/BiometricPrompt;", r"^authenticate$"),
+        ("biometric (BiometricPrompt)", "Landroid/hardware/biometrics/BiometricPrompt;", r"^authenticate$"),
+        ("biometric (FingerprintManager)", "Landroid/hardware/fingerprint/FingerprintManager;", r"^authenticate$"),
+        ("biometric (FingerprintManagerCompat)", "Landroidx/core/hardware/fingerprint/FingerprintManagerCompat;", r"^authenticate$"),
+        ("device credential (KeyguardManager)", "Landroid/app/KeyguardManager;", r"^createConfirmDeviceCredentialIntent$"),
+        ("login SDK (Google Sign-In)", "Lcom/google/android/gms/auth/api/signin/GoogleSignInClient;", r"^getSignInIntent$"),
+        ("login SDK (Firebase Auth)", "Lcom/google/firebase/auth/FirebaseAuth;", r"^signIn"),
+        ("login SDK (AppAuth OAuth)", "Lnet/openid/appauth/AuthorizationService;",
+         r"^(performAuthorizationRequest|getAuthorizationRequestIntent)$"),
+        ("login SDK (Credential Manager)", "Landroidx/credentials/CredentialManager;", r"^getCredential"),
+        ("OTP (SMS Retriever)", "Lcom/google/android/gms/auth/api/phone/SmsRetrieverClient;", r"^startSms"),
+    ]
+    # 程式碼設定密碼欄位; 要在登入相關的 class / method 裡才算 (排除顯示 / 隱藏密碼等)
+    # 使用: lab_068 (透過 find_auth_mechanisms)
+    AUTH_PASSWORD_APIS = [
+        ("password field (setInputType)", "Landroid/widget/TextView;", r"^setInputType$"),
+        ("password field (setInputType)", "Landroid/widget/EditText;", r"^setInputType$"),
+        ("password field (PasswordTransformationMethod)", "Landroid/text/method/PasswordTransformationMethod;", r"^getInstance$"),
+    ]
+    # 呼叫者在 Android / androidx 等標準函式庫裡: 是函式庫內部的轉呼叫, 不是 App 的使用
+    AUTH_STD_LIB_PREFIXES = ("Landroidx/", "Landroid/", "Lcom/google/android/material/", "Lkotlin", "Lj$/")
+    ACCOUNT_INPUT_TYPES = (0x21, 0xd1, 0x61)   # textEmailAddress / textWebEmailAddress / textPersonName
+    LOGIN_NAME_RE = re.compile(r"login|log_in|signin|sign_in|logon|log_on", re.I)
+    NOT_LOGIN_RE = re.compile(r"proxy|wifi|wi_fi|vpn|hotspot|export|import|backup|encrypt|decrypt|archive|zip", re.I)
+    LOGIN_CONTEXT_RE = re.compile(r"login|signin|sign_in|logon|auth|account|credential", re.I)
+    AUTH_SCREEN_RE = re.compile(r"login|signin|sign_in|logon|auth|unlock|lock|verify|passcode", re.I)
+    # 函式庫 / SDK 自帶的版面 (twid_ = TWCA 行動身分識別 SDK 的密碼視窗)
+    LIB_LAYOUT_RE = re.compile(r"^(abc_|mtrl_|design_|material_|m3_|preference|select_dialog|notification_|support_|"
+                               r"custom_dialog|browser_actions|com_facebook|common_google|exo_|leak_|twid_)")
+
+    def short_ref(class_name, method_name=""):
+        """'Lcom/a/Login;' + 'onCreate' -> 'com.a.Login.onCreate'"""
+        name = class_name[1:-1].replace("/", ".") if class_name.startswith("L") else class_name
+        return name + ("." + method_name if method_name else "")
+
+    def reach_app_code(dx, start, prefixes, depth=4, limit=300):
+        """從 start 往上追呼叫者 depth 層, 回傳第一個 App 自己套件的 method ('a.b.C.m'); 追不到回傳 None
+        callback 沒有呼叫者時, 改從建立該物件的地方 (<init> 的呼叫者) 繼續追 (同 path_evidence)
+        使用: lab_068 (透過 find_auth_mechanisms)"""
+        frontier, seen = [start], set()
+        for _ in range(depth + 1):
+            nxt = []
+            for ma in frontier:
+                key = (ma.class_name, ma.name, str(ma.descriptor))
+                if key in seen or len(seen) >= limit:
+                    continue
+                seen.add(key)
+                if ma.class_name.startswith(prefixes):
+                    return short_ref(ma.class_name, ma.name)
+                try:
+                    callers = [m for _, m, _ in ma.get_xref_from()]
+                    if not callers and ma.class_name in dx.classes:
+                        callers = [m for init in dx.classes[ma.class_name].get_methods() if init.name == "<init>"
+                                   for _, m, _ in init.get_xref_from() if m.class_name != ma.class_name]
+                except Exception:
+                    callers = []
+                nxt += callers
+            frontier = nxt
+        return None
+
+    def sets_password_input(ma):
+        """method 裡 setInputType 傳入的常數是密碼類型 (PASSWORD_INPUT_TYPES)
+        使用: lab_068 (透過 find_auth_mechanisms)"""
+        try:
+            last = None
+            for ins in ma.get_method().get_instructions():
+                name, out = ins.get_name(), ins.get_output()
+                if name.startswith("const") and "string" not in name and "class" not in name:
+                    try:
+                        last = int(out.split(",")[-1].strip(), 0)
+                    except ValueError:
+                        last = None
+                elif name.startswith("invoke") and "setInputType(I)V" in out and last is not None \
+                        and (last & 0xfff) in PASSWORD_INPUT_TYPES:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def login_layouts(a):
+        """App 的版面 (函式庫 / SDK 自帶的排除) 裡的密碼欄位; 用 resources.arsc 對應檔名 (資源路徑被縮短也找得到)
+        回傳 (登入畫面: 帳號 + 密碼欄位或名稱含 login, 只有密碼欄位看不出是登入的版面)
+        使用: lab_068 (透過 find_auth_mechanisms)"""
+        try:
+            from androguard.core.axml import AXMLPrinter
+        except ImportError:
+            from androguard.core.bytecodes.axml import AXMLPrinter
+        import xml.etree.ElementTree as ET
+        files = {}
+        try:
+            arsc = a.get_android_resources()
+            package = arsc.get_packages_names()[0]
+            arsc.get_id_resources(package)   # 觸發解析, resource_keys 才有內容
+            for name, rid in arsc.resource_keys[package].get("layout", {}).items():
+                for _, path in arsc.get_resolved_res_configs(rid):
+                    files.setdefault(path, name)
+        except Exception:
+            files = {f: f.rsplit("/", 1)[-1][:-4] for f in a.get_files()
+                     if f.startswith("res/layout") and f.endswith(".xml")}
+        login, other = set(), set()
+        for path, name in files.items():
+            if LIB_LAYOUT_RE.match(name) or NOT_LOGIN_RE.search(name):
+                continue
+            try:
+                root = ET.fromstring(AXMLPrinter(a.get_file(path)).get_buff())
+            except Exception:
+                continue
+            password = account = 0
+            for el in root.iter():
+                kind = (el.get(ANDROID_NS + "inputType") or "").lower()
+                hints = (el.get(ANDROID_NS + "autofillHints") or "").lower()
+                try:
+                    num = int(kind, 0) if kind.startswith("0x") or kind.isdigit() else None
+                except ValueError:
+                    num = None
+                if "password" in kind or "password" in hints or el.get(ANDROID_NS + "password") == "true" \
+                        or (num is not None and (num & 0xfff) in PASSWORD_INPUT_TYPES):
+                    password += 1
+                elif "email" in kind or "username" in hints or "email" in hints \
+                        or (num is not None and (num & 0xfff) in ACCOUNT_INPUT_TYPES):
+                    account += 1
+            if password:
+                (login if account or LOGIN_NAME_RE.search(name) else other).add(name)
+        return sorted(login), sorted(other)
+
+    def find_auth_mechanisms(a, dx):
+        """找 App 的身分鑑別機制: 鑑別 API 往上追得到 App 自己的程式碼、App 的登入畫面、登入程式碼設定的密碼欄位
+        回傳 (mechanisms [{type, where, screen}], clues [{type, where}]); clues 是看不出是不是 App 鑑別機制的線索
+        使用: lab_068"""
+        prefixes = app_own_prefixes(a)
+        mechanisms, clues, seen = [], [], set()
+
+        def add(items, entry):
+            key = tuple(sorted(entry.items()))
+            if key not in seen:
+                seen.add(key)
+                items.append(entry)
+
+        for label, cls, method_re in AUTH_APIS + AUTH_PASSWORD_APIS:
+            is_password = label.startswith("password")
+            for api in dx.find_methods(classname=re.escape(cls), methodname=method_re):
+                for _, caller, _ in api.get_xref_from():
+                    if caller.is_external() or caller.class_name.startswith(AUTH_STD_LIB_PREFIXES):
+                        continue
+                    where = short_ref(caller.class_name, caller.name)
+                    if is_password and ("setInputType" in label and not sets_password_input(caller)
+                                        or NOT_LOGIN_RE.search(where)):
+                        continue
+                    hit = reach_app_code(dx, caller, prefixes) if prefixes else None
+                    if hit is None:
+                        if not is_password:
+                            add(clues, {"type": label + ", not reached from app code", "where": where})
+                        continue
+                    # 密碼欄位要在登入相關的 class / method (只看 class 簡名, 套件名不算); 否則多半是顯示 / 隱藏密碼
+                    simple = ".".join(hit.split(".")[-2:]) + " " + ".".join(where.split(".")[-2:])
+                    if is_password and not LOGIN_CONTEXT_RE.search(simple):
+                        continue
+                    screen = ".".join(hit.split(".")[-2:])
+                    add(mechanisms, {"type": label, "where": where if where == hit else "%s <- %s" % (where, hit),
+                                     "screen": "login/unlock screen" if AUTH_SCREEN_RE.search(screen) else ""})
+        login, other = login_layouts(a)
+        for name in login:
+            add(mechanisms, {"type": "login screen (account + password field or login name)", "where": "layout " + name,
+                             "screen": "login/unlock screen"})
+        for name in other:
+            add(clues, {"type": "password field (login not identified)", "where": "layout " + name})
+        for act in a.get_activities():
+            simple = act.rsplit(".", 1)[-1]
+            if LOGIN_NAME_RE.search(simple) and not act.startswith("com.google."):
+                add(clues, {"type": "login-named activity", "where": act})
+        return mechanisms[:20], clues[:20]
 
     # ---- 加殼判斷 ----
 

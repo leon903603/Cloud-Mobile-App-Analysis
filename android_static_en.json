@@ -660,14 +660,14 @@
         "desc": "Please make sure the app can check if the SSL certificate is still valid. If it does not check correctly, it may allow SSL connections with self-signed, expired or different CN certificates. This app does not check if the SSL certificate is still valid. It may allow self-signed, expired or different CN certificates for SSL connections. This is a serious threat that allows attackers to use man-in-the-middle attacks without your knowledge. If you are sending sensitive information such as user accounts or passwords, it is possible that this could be compromised."
     },
     "AS-lab068": {
-        "title": "user identification is performed when using transaction resources (Biometric API)",
-        "mas": "",
+        "title": "User Authentication Mechanism Check",
+        "mas": "4.1.4.1.1",
         "mast": "",
-        "real_mstg": "MSTG-AUTH-7|MSTG-AUTH-10|MSTG-NETWORK-5",
-        "owasp_mobile": "M4",
-        "level": "CRITICAL",
+        "real_mstg": "MASVS-AUTH-1",
+        "owasp_mobile": "M3",
+        "level": "WARNING",
         "cve": "",
-        "desc": "User identity authentication is a method to ensure the user's identity. Through user identity authentication, the user's identity can be ensured, and the user's information can not be accessed by others.\nThere are many methods for user identification, such as passwords, biometrics, fingerprints, face recognition, and so on.\nIn Android, you can use the Biometric API to implement biometrics, but be aware that if it is not implemented correctly, there will be security issues.\nPlease confirm whether the biometric identification is correctly performed before using the transaction resources\nrefer to: \n(1) https: //android-developers.googleblog.com/2019/10/one-biometric-api-over-all-android.html\n(2) https: //developer.android.com/training/sign-in/biometric-auth"
+        "desc": "The app has no way to confirm who the user is, so anyone holding the phone can use the app's features and data.\n\nPasses when the app's own code calls biometric, device credential, login SDK or OTP APIs (the call must trace back to the app's own code within 4 levels), or the app has its own login screen (account and password fields, or a screen named login). Fails when the app's code is visible and none is found. Only login-named screens, authentication calls not traceable to app code, SDK password dialogs, or apps whose code is not visible are reported as Not evaluated.\n\nFix: provide a login mechanism such as account and password, biometrics or OTP, and allow access to the app's features and data only after the user is verified.\n\nLimitation: web logins, custom secure keyboards and server-only checks are not visible; when users are actually asked to authenticate cannot be confirmed.\n\nRef: https://mas.owasp.org/MASVS/controls/MASVS-AUTH-1/ | https://developer.android.com/identity/sign-in/biometric-auth"
     },
     "AS-lab069": {
         "title": "Overlay Attack (Tapjacking) Prevention Detection",

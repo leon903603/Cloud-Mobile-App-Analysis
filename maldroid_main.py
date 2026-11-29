@@ -5468,155 +5468,34 @@ Please modify or remove any weaknesses in the program:""", ["SSL_Security"])
                                      get_name() + used_method.get_descriptor())
                                     
     # ------------------------------------------------------------------------
-    # [lab_068] - user identification is performed when using transaction resources
-    # 實作：使用者使用Biometric API時，是否有實作 onAuthenticationError, onAuthenticationSucceeded, onAuthenticationFailed (no callback function)
-    # Reference: https://android-developers.googleblog.com/2019/10/one-biometric-api-over-all-android.html
-
-    # Check is Biometric API used
-    path_has_biometric = vmx.get_tainted_packages(
-    ).search_class_methods_exact_match('Landroidx/biometric/BiometricPrompt;', 'init', '(Landroidx/fragment/app/FragmentManager; Landroidx/biometric/BiometricViewModel; Ljava/util/concurrent/Executor; Landroidx/biometric/BiometricPrompt$AuthenticationCallback;)V')
-
-    if path_has_biometric:
-        onAuthenticationFailed = False
-        onAuthenticationError = False
-        onAuthenticationSucceeded = False
-        methods_onAuthenticationFailed_list = []
-        methods_onAuthenticationError_list = []
-        methods_onAuthenticationSucceeded_list = []
-
-
-        # public - onAuthenticationFailed()V
-        path_onAuthenticationFailed = vmx.get_tainted_packages(
-        ).search_methods_exact_match(
-            "onAuthenticationFailed",
-            "()V"
-        )
-        path_onAuthenticationFailed = filteringEngine.filter_list_of_paths(
-        d, path_onAuthenticationFailed)
-
-        datas = analysis.get_source_Paths(d, path_onAuthenticationFailed)
-        for data in datas:
-            src_class_name = data["src_class_name"]
-            src_method_name = data["src_method_name"]
-            src_descriptor = data["src_descriptor"]
-
-            if src_method_name == "onAuthenticationFailed":
-                onAuthenticationFailed = True
-                ins_count = 0
-                method = d.get_specific_class_method_descriptor(src_class_name, src_method_name, src_descriptor)
-                for ins in method.get_instructions():
-                    ins_count = ins_count + 1
-                
-                # 複寫後完全對該 function 沒有任何操作
-                if ins_count == 0:
-                    methods_onAuthenticationFailed_list.append(method)
-
-        # public - onAuthenticationError()V
-        path_onAuthenticationError = vmx.get_tainted_packages(
-        ).search_methods_exact_match(
-            "onAuthenticationError",
-            "(I Ljava/lang/CharSequence;)V"
-        )
-
-        path_onAuthenticationError = filteringEngine.filter_list_of_paths(
-        d, path_onAuthenticationError)
-
-        datas = analysis.get_source_Paths(d, path_onAuthenticationError)
-        for data in datas:
-            src_class_name = data["src_class_name"]
-            src_method_name = data["src_method_name"]
-            src_descriptor = data["src_descriptor"]
-
-            if src_method_name == "onAuthenticationError":
-                onAuthenticationError = True
-                ins_count = 0
-                method = d.get_specific_class_method_descriptor(src_class_name, src_method_name, src_descriptor)
-                #print(method)
-                for ins in method.get_instructions():
-                    ins_count = ins_count + 1
-                
-                # 複寫後完全對該 function 沒有任何操作
-                if ins_count == 0:
-                    methods_onAuthenticationError_list.append(method)
-
-        # public - onAuthenticationSucceeded()V
-        path_onAuthenticationSucceeded = vmx.get_tainted_packages(
-        ).search_methods_exact_match(
-            "onAuthenticationSucceeded",
-            "(Landroidx/biometric/BiometricPrompt$AuthenticationResult;)V"
-        )
-
-        path_onAuthenticationSucceeded = filteringEngine.filter_list_of_paths(
-        d, path_onAuthenticationSucceeded)
-
-        datas = analysis.get_source_Paths(d, path_onAuthenticationSucceeded)
-        for data in datas:
-            src_class_name = data["src_class_name"]
-            src_method_name = data["src_method_name"]
-            src_descriptor = data["src_descriptor"]
-
-            if src_method_name == "onAuthenticationSucceeded":
-                onAuthenticationSucceeded = True
-                ins_count = 0
-                method = d.get_specific_class_method_descriptor(src_class_name, src_method_name, src_descriptor)
-                
-                for ins in method.get_instructions():
-                    ins_count = ins_count + 1
-                
-                # 複寫後完全對該 function 沒有任何操作
-                if ins_count == 0:
-                    methods_onAuthenticationSucceeded_list.append(method)
-        
-        
-        check_implementation = False
-        # 未覆寫 onAuthenticationError, onAuthenticationSucceeded, onAuthenticationFailed
-        if (onAuthenticationFailed == False or onAuthenticationError == False or onAuthenticationSucceeded == False):
-            log_level = "Critical"
-            log_partial_prefix_msg = u"使用了生物識別 API，但未覆寫 onAuthenticationFailed, onAuthenticationError, onAuthenticationSucceeded。"
-            log_partial_prefix_msg_en = "Biometric API is used, but not implement onAuthenticationFailed, onAuthenticationError, onAuthenticationSucceeded"
-            
-        # 有複寫 onAuthenticationError, onAuthenticationSucceeded, onAuthenticationFailed ，但是沒有任何操作
-        elif len(methods_onAuthenticationFailed_list) >= 0 or len(methods_onAuthenticationError_list) >= 0 or len(methods_onAuthenticationSucceeded_list) >= 0:
-            check_implementation = True
-            log_level = "Warning"
-            log_partial_prefix_msg = u"使用了生物識別 API，有覆寫 onAuthenticationFailed, onAuthenticationError, onAuthenticationSucceeded，但沒有任何操作。"
-            log_partial_prefix_msg_en = "Biometric API is used, already implement onAuthenticationFailed, onAuthenticationError, onAuthenticationSucceeded but no any instructions"
-
-        
+    # [lab_068] 4.1.4.1.1 使用者身分鑑別機制
+    # WARNING -> 寫入 (Failed); NOT_EVALUATED -> 報告顯示 Not evaluated; PASS -> 不寫入
+    result_lab068 = get_androguard('/lab_068')
+    if isinstance(result_lab068, dict) and result_lab068.get('verdict') == 'WARNING':
         writer.startWriter(
-            "USER_Identification", log_level,
-            u"[AS-lab068][OWASP-V4.7,4.10,5.5][M4] 是否正確實作使用者生物辨識身分鑑別 (Biometric API)",
-            log_partial_prefix_msg + u"""
-使用者身分鑑別是一種確保使用者身分的方法，透過使用者身分鑑別，可以確保使用者的身分，並且確保使用者的資料不會被其他人存取。
-使用者身分鑑別的方法有很多種，例如：密碼、生物識別、指紋、人臉辨識等等。
-在 Android 中，可以使用 Biometric API 來實作生物識別，但是要注意，如果沒有正確實作，則會有安全性的問題。
-請確認在使用交易資源前，是否有正確實作生物辨識身分鑑別
-參考: 
-(1) https://android-developers.googleblog.com/2019/10/one-biometric-api-over-all-android.html
-(2) https://developer.android.com/training/sign-in/biometric-auth
-""" + "||" + log_partial_prefix_msg_en + """
-User identity authentication is a method to ensure the user's identity. Through user identity authentication, the user's identity can be ensured, and the user's information can not be accessed by others.
-There are many methods for user identification, such as passwords, biometrics, fingerprints, face recognition, and so on.
-In Android, you can use the Biometric API to implement biometrics, but be aware that if it is not implemented correctly, there will be security issues.
-Please confirm whether the biometric identification is correctly performed before using the transaction resources
-refer to: 
-(1) https://android-developers.googleblog.com/2019/10/one-biometric-api-over-all-android.html
-(2) https://developer.android.com/training/sign-in/biometric-auth
-""", ["user_Identification"])
-
-        if check_implementation:
-            for method in methods_onAuthenticationFailed_list:
-                writer.write(method, u"未實做 onAuthenticationFailed。", "Not implement onAuthenticationFailed.")
-            for method in methods_onAuthenticationError_list:
-                writer.write(method, u"未實做 onAuthenticationError。", "Not implement onAuthenticationError.")
-            for method in methods_onAuthenticationSucceeded_list:
-                writer.write(method, u"未實做 onAuthenticationSucceeded。", "Not implement onAuthenticationSucceeded.")
-    else:
-        writer.startWriter(
-            "USER_Identification", "INFO",
-            u"[AS-lab068][OWASP-V4.7,4.10,5.5][M4] 是否正確實作使用者生物辨識身分鑑別 (Biometric API)",
-            u"未偵測到使用 Biometric API" + "||" + "No Biometric API used", ["user_Identification"])
-    
+            "USER_AUTHENTICATION_MISSING", LEVEL_WARNING,
+            u"[AS-lab068][MAS-4.1.4.1.1][MASVS-AUTH-1][M3] 使用者身分鑑別機制檢查",
+            u"App 沒有確認使用者身分的機制，拿到手機的人就能使用 App 的功能與資料。" u"\n\n"
+            u"判定：App 自己的程式碼有呼叫生物辨識、裝置鎖驗證、登入 SDK 或 OTP（往上追 4 層要追得到 App 自己的程式碼），或有自己的登入畫面（帳號加密碼欄位，或畫面名稱含 login），即符合。程式碼看得到，但都找不到，即不符合。只有名稱含 login 的畫面、追不到 App 程式碼的鑑別呼叫、SDK 的密碼視窗，或看不到 App 程式碼的，列為 Not evaluated。" u"\n\n"
+            u"修正：提供帳號密碼、生物辨識或 OTP 等登入機制，使用者通過驗證後才能使用 App 的功能與資料。" u"\n\n"
+            u"限制：網頁登入、自製安全鍵盤、只在伺服器端驗證者看不到；無法確認使用者實際在哪個時間點被要求鑑別。" u"\n\n"
+            u"參考: https://mas.owasp.org/MASVS/controls/MASVS-AUTH-1/ | https://developer.android.com/identity/sign-in/biometric-auth"
+            + "||" +
+            u"The app has no way to confirm who the user is, so anyone holding the phone can use the app's features and data." u"\n\n"
+            u"Passes when the app's own code calls biometric, device credential, login SDK or OTP APIs (the call must trace back to the app's own code within 4 levels), or the app has its own login screen (account and password fields, or a screen named login). Fails when the app's code is visible and none is found. Only login-named screens, authentication calls not traceable to app code, SDK password dialogs, or apps whose code is not visible are reported as Not evaluated." u"\n\n"
+            u"Fix: provide a login mechanism such as account and password, biometrics or OTP, and allow access to the app's features and data only after the user is verified." u"\n\n"
+            u"Limitation: web logins, custom secure keyboards and server-only checks are not visible; when users are actually asked to authenticate cannot be confirmed." u"\n\n"
+            u"Ref: https://mas.owasp.org/MASVS/controls/MASVS-AUTH-1/ | https://developer.android.com/identity/sign-in/biometric-auth",
+            [u"Authentication"])
+        _write_detail(u"No biometric, device credential, login SDK, OTP or login screen found in app code")
+    elif isinstance(result_lab068, dict) and result_lab068.get('verdict') == 'NOT_EVALUATED':
+        if result_lab068.get('reason', '').startswith('app code not visible'):
+            _review_required('AS-lab068', u"the app's own code is not visible (the app may be packed), so its authentication mechanism cannot be checked.", [])
+        else:
+            _review_required('AS-lab068', u"only possible login clues were found; check whether the app authenticates users at these places.",
+                             [u"[%s] %s" % (c.get('type', ''), c.get('where', '')) for c in result_lab068.get('clues', [])])
+    elif not isinstance(result_lab068, dict):
+        _review_required('AS-lab068', u"the analysis service returned no result.", [])
 
     #----------------------------------------------------------------
     
