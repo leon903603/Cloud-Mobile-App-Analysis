@@ -5290,12 +5290,12 @@ See this video: https://www.youtube.com/watch?v=tGw1fxUD-uY""",
             u"[AS-lab064][M7] APP安裝來源檢查",
             u"App 未檢查安裝來源時，被重新打包的 App 可經由第三方市集或網站散布並正常執行，使用者難以分辨真偽。" u"\n\n"
             u"本檢查判斷 App 是否呼叫 getInstallerPackageName / getInstallSourceInfo 確認安裝來源，或改用具同等防護能力的 Play Integrity、Google Play Licensing (LVL) 與防護 SDK（App 自己的程式碼須有呼叫，只打包不算）；皆未發現即判定缺少安裝來源檢查。" u"\n\n"
-            u"限制：靜態分析無法涵蓋所有實作方式，亦無法確認機制實際是否生效，建議搭配動態測試。" u"\n\n"
+            u"限制：靜態分析無法涵蓋所有實作方式，亦無法確認機制實際是否生效。" u"\n\n"
             u"參考: https://developer.android.com/reference/android/content/pm/PackageManager#getInstallSourceInfo(java.lang.String) | https://developer.android.com/google/play/integrity"
             + "||" +
             u"When the app does not check its installation source, a repackaged copy can be distributed through third-party stores or websites and still run normally, making it hard for users to tell it from the genuine app." u"\n\n"
             u"This check determines whether the app calls getInstallerPackageName / getInstallSourceInfo to verify its installation source, or relies on Play Integrity, Google Play Licensing (LVL) or a protection SDK that provides equivalent protection (the app's own code must call it; merely bundling it does not count); if neither is found, the installation source check is considered missing." u"\n\n"
-            u"Limitation: static analysis cannot cover every possible implementation, nor confirm that the mechanism actually works at runtime; dynamic testing is recommended." u"\n\n"
+            u"Limitation: static analysis cannot cover every possible implementation, nor confirm that the mechanism actually works at runtime." u"\n\n"
             u"Ref: https://developer.android.com/reference/android/content/pm/PackageManager#getInstallSourceInfo(java.lang.String) | https://developer.android.com/google/play/integrity",
             [u"Hacker"])
         _write_detail(u"No installation source check found in app code")
