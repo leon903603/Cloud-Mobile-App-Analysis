@@ -12,6 +12,23 @@ import { CreditBank } from "./services/creditBank";
 
 import { GuestJob } from "./models/GuestJob";
 import { safeEqual } from "./guest_routes";
+import { dispatchGuestJob } from "./dispatch";
+
+/**
+ * Atomically unlock a paid guest job and dispatch background analysis if claimed.
+ * Shared by both dev simulation checkout and production NewebPay webhook notify.
+ */
+function activatePaidGuestJob(jobId: string, paidAt: string): string {
+  const downloadToken = crypto.randomBytes(32).toString("hex");
+  const claimed = GuestJob.unlockAndClaimPaidAnalysis(jobId, downloadToken, paidAt);
+  if (claimed) {
+    dispatchGuestJob(jobId).catch((err) => {
+      console.error(`[guest] Post-payment analysis dispatch failed for ${jobId}:`, err);
+      GuestJob.update(jobId, { status: "error" });
+    });
+  }
+  return downloadToken;
+}
 import {
   sendReceiptEmailSafe,
   generateReceiptHtml,
@@ -430,8 +447,8 @@ router.post("/guest-checkout", async (req, res) => {
     return res.status(403).json({ error: "forbidden", message: "Invalid or missing authorization secret." });
   }
 
-  if (job.status !== "done") {
-    return res.status(400).json({ error: "Report is not ready yet. Please wait for analysis to complete." });
+  if (job.status !== "uploaded") {
+    return res.status(400).json({ error: "Please upload your application file before proceeding to payment." });
   }
 
   if (job.isPaid) {
@@ -441,19 +458,14 @@ router.post("/guest-checkout", async (req, res) => {
   // If NewebPay keys are not configured, allow local development testing simulation
   if (!MERCHANT_ID || !HASH_KEY || !HASH_IV) {
     if (process.env.NODE_ENV !== "production") {
-      const downloadToken = crypto.randomBytes(32).toString("hex");
-      GuestJob.update(jobId, {
-        isPaid: 1,
-        downloadToken,
-        downloadsRemaining: 5,
-        paidAt: new Date().toISOString(),
-      });
-      console.log(`[Dev Simulation] Auto-unlocked guest report ${jobId} with token ${downloadToken.slice(0, 8)}...`);
+      const downloadToken = activatePaidGuestJob(jobId, new Date().toISOString());
+      console.log(`[Dev Simulation] Paid & dispatched guest analysis ${jobId} with token ${downloadToken.slice(0, 8)}...`);
       return res.json({
         simulated: true,
-        message: "Payment simulated successfully in development mode.",
+        message: "Payment simulated successfully in development mode. Analysis started.",
         jobId,
         downloadToken,
+        status: "analyzing",
       });
     }
     return res.status(503).json({ error: "NewebPay is not configured" });
@@ -538,14 +550,8 @@ router.post("/notify", async (req, res) => {
   const updated = markPaid.run(result.TradeNo ?? null, paidAt, orderNo);
   if (updated.changes === 1) {
     if (order.orderType === "guest_report" && order.jobId) {
-      const downloadToken = crypto.randomBytes(32).toString("hex");
-      GuestJob.update(order.jobId, {
-        isPaid: 1,
-        downloadToken,
-        downloadsRemaining: 5,
-        paidAt,
-      });
-      console.log(`NewebPay: unlocked guest report ${order.jobId} (${orderNo})`);
+      activatePaidGuestJob(order.jobId, paidAt);
+      console.log(`NewebPay: unlocked & started guest analysis ${order.jobId} (${orderNo})`);
     } else {
       await CreditBank.grantPurchase({
         uid: order.uid,

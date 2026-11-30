@@ -92,34 +92,32 @@ async function runGuestE2ETest() {
     assert.strictEqual(uploadRes.status, 200, "upload must return 200");
     const uploadData = (await uploadRes.json()) as { success: boolean; status: string };
     assert.strictEqual(uploadData.success, true);
-    assert.strictEqual(uploadData.status, "analyzing");
-    console.log("✓ Phase 2: POST /guest/upload accepted valid binary and triggered analysis");
+    assert.strictEqual(uploadData.status, "uploaded", "Pay-before-analysis must stop at 'uploaded' before payment");
+    console.log("✓ Phase 2: POST /guest/upload accepted valid binary and queued for payment (no free analysis)");
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Phase 3: Poll for Analysis Completion (Simulation Fallback)
+    // Phase 3: Unpaid Guard (No analysis & no retry before payment)
     // ─────────────────────────────────────────────────────────────────────────
-    let jobStatus: any = null;
-    for (let i = 0; i < 30; i++) {
-      const statusRes = await fetch(`${baseUrl}/guest/job-status/${jobId}`, {
-        headers: { "x-guest-secret": secretKey },
-      });
-      assert.strictEqual(statusRes.status, 200);
-      jobStatus = await statusRes.json();
-      if (jobStatus.status === "done" || jobStatus.status === "error") {
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 200));
-    }
-
-    assert.strictEqual(jobStatus.status, "done", "Analysis must complete with status 'done'");
-    assert.strictEqual(jobStatus.isPaid, false, "Job must initially be unpaid");
-    assert.ok(jobStatus.summaryPreview, "summaryPreview must be generated");
+    const prePayStatusRes = await fetch(`${baseUrl}/guest/job-status/${jobId}`, {
+      headers: { "x-guest-secret": secretKey },
+    });
+    assert.strictEqual(prePayStatusRes.status, 200);
+    const prePayStatus = (await prePayStatusRes.json()) as any;
+    assert.strictEqual(prePayStatus.status, "uploaded", "Job must remain 'uploaded' until paid");
+    assert.strictEqual(prePayStatus.isPaid, false, "Job must initially be unpaid");
     assert.strictEqual(
-      jobStatus.downloadToken,
+      prePayStatus.downloadToken,
       undefined,
       "downloadToken must remain hidden for unpaid job (IDOR protection)"
     );
-    console.log("✓ Phase 3: GET /guest/job-status/:jobId reported completion with preview");
+
+    const unpaidRetryRes = await fetch(`${baseUrl}/guest/retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-guest-secret": secretKey },
+      body: JSON.stringify({ jobId }),
+    });
+    assert.strictEqual(unpaidRetryRes.status, 402, "Unpaid retry must be blocked with 402 Payment Required");
+    console.log("✓ Phase 3: Verified unpaid job waits at 'uploaded' and blocks retry with 402");
 
     // ─────────────────────────────────────────────────────────────────────────
     // Phase 4: Strict Unpaid Download Protection (402 Payment Required)
@@ -139,7 +137,7 @@ async function runGuestE2ETest() {
     console.log("✓ Phase 4: GET /guest/report/:token strictly blocked unpaid download with 402");
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Phase 5: Payment Gateway Checkout (NewebPay guest-checkout unlock)
+    // Phase 5: Payment Checkout -> Triggers Background Analysis -> Completion
     // ─────────────────────────────────────────────────────────────────────────
     const checkoutRes = await fetch(`${baseUrl}/api/newebpay/guest-checkout`, {
       method: "POST",
@@ -152,21 +150,57 @@ async function runGuestE2ETest() {
 
     assert.strictEqual(checkoutRes.status, 200, "guest-checkout must return 200");
     const checkoutData = (await checkoutRes.json()) as any;
-    assert.ok(checkoutData.downloadToken, "downloadToken must be issued upon payment/unlock");
+    assert.ok(checkoutData.downloadToken, "downloadToken must be issued upon payment");
     const token = checkoutData.downloadToken;
 
-    // Verify job is now unlocked via GET /guest/job-status/:jobId
-    const paidStatusRes = await fetch(`${baseUrl}/guest/job-status/${jobId}`, {
-      headers: { "x-guest-secret": secretKey },
-    });
-    const paidStatus = (await paidStatusRes.json()) as any;
-    assert.strictEqual(paidStatus.isPaid, true, "Job must now be marked as isPaid: true");
+    let jobStatus: any = null;
+    for (let i = 0; i < 30; i++) {
+      const statusRes = await fetch(`${baseUrl}/guest/job-status/${jobId}`, {
+        headers: { "x-guest-secret": secretKey },
+      });
+      assert.strictEqual(statusRes.status, 200);
+      jobStatus = await statusRes.json();
+      if (jobStatus.status === "done" || jobStatus.status === "error") {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+
+    assert.strictEqual(jobStatus.status, "done", "Post-payment analysis must complete with status 'done'");
+    assert.strictEqual(jobStatus.isPaid, true, "Job must now be marked as isPaid: true");
+    assert.ok(jobStatus.summaryPreview, "summaryPreview must be generated");
     assert.strictEqual(
-      paidStatus.downloadToken,
+      jobStatus.downloadToken,
       token,
       "downloadToken must now be revealed to authenticated visitor"
     );
-    console.log("✓ Phase 5: POST /api/newebpay/guest-checkout successfully unlocked job and revealed token");
+    console.log("✓ Phase 5: Payment unlocked job, triggered analysis, and completed with 'done'");
+
+    // Phase 5b: Verify paid retry only allowed when status === 'error'
+    const nonErrorRetryRes = await fetch(`${baseUrl}/guest/retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-guest-secret": secretKey },
+      body: JSON.stringify({ jobId }),
+    });
+    assert.strictEqual(nonErrorRetryRes.status, 400, "Retry on completed 'done' job must return 400");
+
+    GuestJob.update(jobId, { status: "error" });
+    const paidRetryRes = await fetch(`${baseUrl}/guest/retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-guest-secret": secretKey },
+      body: JSON.stringify({ jobId }),
+    });
+    assert.strictEqual(paidRetryRes.status, 200, "Paid failed job retry must succeed with 200");
+    for (let i = 0; i < 30; i++) {
+      const statusRes = await fetch(`${baseUrl}/guest/job-status/${jobId}`, {
+        headers: { "x-guest-secret": secretKey },
+      });
+      jobStatus = await statusRes.json();
+      if (jobStatus.status === "done" || jobStatus.status === "error") break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.strictEqual(jobStatus.status, "done", "Retried paid analysis must complete with 'done'");
+    console.log("✓ Phase 5b: Paid guest retry (POST /guest/retry) verified");
 
     // ─────────────────────────────────────────────────────────────────────────
     // Phase 6: Paid Report Download & Quota Enforcement (5 downloads limit)
@@ -197,9 +231,9 @@ async function runGuestE2ETest() {
     console.log("✓ Phase 6: GET /guest/report/:token permitted exactly 5 downloads then enforced 403 quota lock");
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Phase 7: Discard Job & Cooldown Enforcement
+    // Phase 7: Discard Job Guard (Paid blocked with 409) & Unpaid Cooldown
     // ─────────────────────────────────────────────────────────────────────────
-    const discardRes = await fetch(`${baseUrl}/guest/discard-job`, {
+    const paidDiscardRes = await fetch(`${baseUrl}/guest/discard-job`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -207,18 +241,44 @@ async function runGuestE2ETest() {
       },
       body: JSON.stringify({ jobId, secretKey }),
     });
+    assert.strictEqual(paidDiscardRes.status, 409, "Paid job must not be discardable (409 Conflict)");
 
-    assert.strictEqual(discardRes.status, 200, "discard-job must return 200");
+    const unpaidDiscardJobId = uuidv4();
+    const unpaidDiscardSecret = uuidv4();
+    GuestJob.create({
+      jobId: unpaidDiscardJobId,
+      secretKey: unpaidDiscardSecret,
+      filename: "unpaid-discard.apk",
+      fileHash: "f".repeat(64),
+      analysisType: "static",
+      status: "uploaded",
+    });
+    cleanups.push(() => {
+      try {
+        GuestJob.delete(unpaidDiscardJobId);
+      } catch {}
+    });
+
+    const discardRes = await fetch(`${baseUrl}/guest/discard-job`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-guest-secret": unpaidDiscardSecret,
+      },
+      body: JSON.stringify({ jobId: unpaidDiscardJobId, secretKey: unpaidDiscardSecret }),
+    });
+
+    assert.strictEqual(discardRes.status, 200, "Unpaid uploaded discard-job must return 200");
     const discardData = (await discardRes.json()) as any;
     assert.strictEqual(discardData.success, true);
     assert.strictEqual(discardData.cooldownSeconds, 600);
 
-    const discardedJob = GuestJob.findByJobId(jobId);
+    const discardedJob = GuestJob.findByJobId(unpaidDiscardJobId);
     assert.strictEqual(discardedJob?.status, "expired", "Job status must transition to 'expired'");
     assert.strictEqual(discardedJob?.uploadPath, null, "uploadPath must be cleared");
     assert.strictEqual(discardedJob?.reportPath, null, "reportPath must be cleared");
 
-    console.log("✓ Phase 7: POST /guest/discard-job purged artifacts and initiated cooldown");
+    console.log("✓ Phase 7: POST /guest/discard-job blocked paid discard (409) and purged unpaid job with cooldown");
 
     // ─────────────────────────────────────────────────────────────────────────
     // Phase 8: Incognito / Cross-Browser Recovery via downloadToken

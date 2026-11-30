@@ -84,6 +84,47 @@ export const GuestJob = {
     return res.changes > 0;
   },
 
+  /**
+   * Atomically mark a guest job as paid and claim it for analysis if it is in
+   * `uploaded` state, preventing orphan paid-but-unstarted jobs on crash.
+   */
+  unlockAndClaimPaidAnalysis(jobId: string, downloadToken: string, paidAt: string): boolean {
+    const tx = db.transaction(() => {
+      db.prepare(
+        "UPDATE guest_jobs SET isPaid = 1, downloadToken = ?, downloadsRemaining = 5, paidAt = ? WHERE jobId = ?"
+      ).run(downloadToken, paidAt, jobId);
+
+      const claimed = db
+        .prepare(
+          "UPDATE guest_jobs SET status = 'analyzing' WHERE jobId = ? AND isPaid = 1 AND status = 'uploaded'"
+        )
+        .run(jobId);
+
+      return claimed.changes === 1;
+    });
+    return tx();
+  },
+
+  /** Atomically claim a paid `uploaded` job to start analysis (prevents duplicate dispatch). */
+  claimForPaidAnalysis(jobId: string): boolean {
+    const res = db
+      .prepare(
+        "UPDATE guest_jobs SET status = 'analyzing' WHERE jobId = ? AND isPaid = 1 AND status = 'uploaded'"
+      )
+      .run(jobId);
+    return res.changes === 1;
+  },
+
+  /** Atomically reset a paid `error` job back to `analyzing` for retry (prevents TOCTOU races). */
+  retryPaidFailed(jobId: string): boolean {
+    const res = db
+      .prepare(
+        "UPDATE guest_jobs SET status = 'analyzing' WHERE jobId = ? AND isPaid = 1 AND status = 'error'"
+      )
+      .run(jobId);
+    return res.changes === 1;
+  },
+
   delete(jobId: string): void {
     db.prepare("DELETE FROM guest_jobs WHERE jobId = ?").run(jobId);
   },

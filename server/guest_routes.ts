@@ -251,16 +251,10 @@ router.post(
       GuestJob.update(job.jobId, {
         uploadPath: key,
         fileType,
-        status: "analyzing",
+        status: "uploaded",
       });
 
-      // Fire and forget analysis in background
-      dispatchGuestJob(job.jobId).catch((err) => {
-        console.error(`[guest] Background analysis failed for ${job.jobId}:`, err);
-        GuestJob.update(job.jobId, { status: "error" });
-      });
-
-      res.json({ success: true, jobId: job.jobId, status: "analyzing" });
+      res.json({ success: true, jobId: job.jobId, status: "uploaded" });
     } catch (err) {
       console.error("upload error:", err);
       res.status(500).json({ message: "Internal server error." });
@@ -334,9 +328,61 @@ router.get(
   }
 );
 
+// ─── POST /guest/retry ────────────────────────────────────────────────────────
+// Retries a failed analysis ONLY if the guest job has already been paid for.
+router.post(
+  "/retry",
+  async (req: Request<{}, {}, { jobId: string; secretKey?: string; downloadToken?: string }>, res: Response): Promise<void> => {
+    try {
+      const { jobId, secretKey, downloadToken } = req.body ?? {};
+      if (!jobId) {
+        res.status(400).json({ message: "Missing jobId." });
+        return;
+      }
+
+      const job = GuestJob.findByJobId(jobId);
+      if (!job) {
+        res.status(404).json({ message: "Job not found." });
+        return;
+      }
+
+      const clientSecret = (req.headers["x-guest-secret"] as string) || secretKey;
+      const clientToken = (req.headers["x-download-token"] as string) || downloadToken;
+
+      const validSecret = job.secretKey ? safeEqual(job.secretKey, clientSecret) : false;
+      const validPaidToken = !!(job.isPaid && job.downloadToken && safeEqual(job.downloadToken, clientToken));
+
+      if (!validSecret && !validPaidToken) {
+        res.status(403).json({ error: "forbidden", message: "Invalid or missing authorization secret." });
+        return;
+      }
+
+      if (!job.isPaid) {
+        res.status(402).json({ error: "payment_required", message: "Payment is required before running analysis." });
+        return;
+      }
+
+      if (!GuestJob.retryPaidFailed(job.jobId)) {
+        res.status(400).json({ message: "Only a failed paid analysis can be retried." });
+        return;
+      }
+
+      dispatchGuestJob(job.jobId).catch((err) => {
+        console.error(`[guest] Background retry analysis failed for ${job.jobId}:`, err);
+        GuestJob.update(job.jobId, { status: "error" });
+      });
+
+      res.json({ success: true, jobId: job.jobId, status: "analyzing" });
+    } catch (err) {
+      console.error("guest retry error:", err);
+      res.status(500).json({ message: "Internal server error." });
+    }
+  }
+);
+
 // ─── POST /guest/discard-job ──────────────────────────────────────────────────
-// Marks a completed unpaid job as discarded, physically deletes S3 artifacts,
-// and starts the 10-minute cooldown
+// Marks an unpaid job (uploaded or done) as discarded, physically deletes S3 artifacts,
+// and starts the 10-minute cooldown. Paid or actively analyzing jobs cannot be discarded.
 router.post(
   "/discard-job",
   async (req: Request<{}, {}, { jobId: string; secretKey?: string }>, res: Response): Promise<void> => {
@@ -357,6 +403,16 @@ router.post(
       const clientSecret = (req.headers["x-guest-secret"] as string) || secretKey;
       if (job.secretKey && !safeEqual(job.secretKey, clientSecret)) {
         res.status(403).json({ error: "forbidden", message: "Invalid authorization secret." });
+        return;
+      }
+
+      if (job.isPaid) {
+        res.status(409).json({ error: "already_paid", message: "Cannot discard a paid job." });
+        return;
+      }
+
+      if (!["uploaded", "done"].includes(job.status)) {
+        res.status(409).json({ error: "invalid_state", message: "Job is not in a discardable state." });
         return;
       }
 
@@ -526,14 +582,14 @@ router.get(
         return;
       }
 
-      if (job.status !== "done") {
-        res.status(202).json({ message: "Report is not ready yet. Check back soon." });
-        return;
-      }
-
       // Strict Payment Gate: Unconditionally reject unpaid download attempts
       if (!job.isPaid) {
         res.status(402).json({ error: "payment_required", message: "Payment required to download this report." });
+        return;
+      }
+
+      if (job.status !== "done") {
+        res.status(202).json({ message: "Report is not ready yet. Check back soon." });
         return;
       }
 

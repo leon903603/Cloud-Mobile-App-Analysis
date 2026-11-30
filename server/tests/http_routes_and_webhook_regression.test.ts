@@ -166,6 +166,8 @@ async function runTests() {
     console.log("✓ Test 2: 403 unpaid block, timing-safe IDOR & 402 download gate verified");
 
     // 3. NewebPay Webhook: invalid TradeSha (400), 1-TWD tamper (400), unlock & idempotency
+    // Transition job to 'uploaded' as required by pay-before-analysis checkout gate
+    GuestJob.update(jobId, { status: "uploaded" });
     const checkoutRes = await fetch(`${baseUrl}/api/newebpay/guest-checkout`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-guest-secret": secretKey },
@@ -275,7 +277,7 @@ async function runTests() {
       analysisType: "static",
       fileHash: "e".repeat(64),
       filename: "resend-target.apk",
-      status: "done",
+      status: "uploaded",
       secretKey: resendSecret,
     });
 

@@ -197,8 +197,9 @@ const StatusIcon: React.FC<{ status: JobStatus; isPaid?: boolean }> = ({ status,
   const cls = "h-3.5 w-3.5";
   switch (status) {
     case "pending":
-    case "uploaded":
       return <Clock className={cls} />;
+    case "uploaded":
+      return isPaid ? <Loader2 className={`${cls} animate-spin`} /> : <CreditCard className={cls} />;
     case "analyzing":
       return <Loader2 className={`${cls} animate-spin`} />;
     case "done":
@@ -211,12 +212,13 @@ const StatusIcon: React.FC<{ status: JobStatus; isPaid?: boolean }> = ({ status,
 const statusLabel = (status: JobStatus, isPaid?: boolean): string => {
   switch (status) {
     case "pending":
-    case "uploaded":
       return "Queued";
+    case "uploaded":
+      return isPaid ? "Payment Confirmed…" : "Ready for Payment";
     case "analyzing":
       return "Analyzing…";
     case "done":
-      return isPaid ? "Report Unlocked" : "Report Ready (Payment Required)";
+      return isPaid ? "Report Unlocked" : "Payment Required";
     case "error":
       return "Analysis Failed";
   }
@@ -225,8 +227,9 @@ const statusLabel = (status: JobStatus, isPaid?: boolean): string => {
 const statusPill = (status: JobStatus, isPaid?: boolean): string => {
   switch (status) {
     case "pending":
-    case "uploaded":
       return "bg-yellow-500/15 text-yellow-400";
+    case "uploaded":
+      return isPaid ? "bg-blue-500/15 text-blue-400" : "bg-amber-500/15 text-amber-400";
     case "analyzing":
       return "bg-blue-500/15 text-blue-400";
     case "done":
@@ -828,14 +831,54 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
         return;
       }
 
+      setJobsList((prev) => {
+        const next = prev.map((j) =>
+          j.jobId === jobId ? { ...j, status: "uploaded" as JobStatus } : j
+        );
+        saveStoredJobs(next);
+        return next;
+      });
       setProgress(100);
       setStep("tracking");
-
-      // Automatically poll analysis progress until done
-      pollStatus(jobId, secretKey);
     },
     [analysisType, pollStatus, appUsername, appPassword, jobsList, activeJobId, cooldownRemaining, turnstileToken]
   );
+
+  const handleRetryPaidJob = async () => {
+    if (!activeJob?.jobId) return;
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (activeJob.secretKey) {
+        headers["x-guest-secret"] = activeJob.secretKey;
+      } else if (activeJob.downloadToken) {
+        headers["x-download-token"] = activeJob.downloadToken;
+      }
+
+      const res = await fetch(`${import.meta.env.VITE_BACKEND_URL}/guest/retry`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jobId: activeJob.jobId,
+          secretKey: activeJob.secretKey || undefined,
+          downloadToken: activeJob.downloadToken || undefined,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.message || "Retry failed.");
+      }
+      setJobsList((prev) => {
+        const next = prev.map((j) =>
+          j.jobId === activeJob.jobId ? { ...j, status: "analyzing" as JobStatus } : j
+        );
+        saveStoredJobs(next);
+        return next;
+      });
+      pollStatus(activeJob.jobId, activeJob.secretKey, 0, activeJob.downloadToken);
+    } catch (err: any) {
+      alert(err.message || "Failed to retry analysis.");
+    }
+  };
 
   // ── NewebPay Checkout for Guest Report ─────────────────────────────────────
 
@@ -866,7 +909,7 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
         setJobsList((prev) => {
           const updated = prev.map((j) =>
             j.jobId === activeJob.jobId
-              ? { ...j, isPaid: true, downloadToken: data.downloadToken }
+              ? { ...j, isPaid: true, downloadToken: data.downloadToken, status: "analyzing" as JobStatus }
               : j
           );
           saveStoredJobs(updated);
@@ -874,9 +917,10 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
         });
         setPaymentNotice({
           type: "success",
-          text: "Payment successful! Your security assessment report is unlocked. Click below to download your PDF report.",
+          text: "Payment successful! Starting your security analysis now.",
         });
         setPaying(false);
+        pollStatus(activeJob.jobId, activeJob.secretKey, 0, data.downloadToken);
         return;
       }
 
@@ -941,9 +985,12 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
   // ── Drag & drop state ──────────────────────────────────────────────────────
 
   const isAnalyzing = Boolean(
-    activeJob && (activeJob.status === "analyzing" || activeJob.status === "pending" || activeJob.status === "uploaded")
+    activeJob &&
+      (activeJob.status === "analyzing" ||
+        activeJob.status === "pending" ||
+        (activeJob.status === "uploaded" && activeJob.isPaid))
   );
-  const hasUnpaidJob = jobsList.some((j) => j.status === "done" && !j.isPaid);
+  const hasUnpaidJob = jobsList.some((j) => (j.status === "uploaded" || j.status === "done") && !j.isPaid);
   const isUploadDisabled = hasUnpaidJob || cooldownRemaining > 0 || isAnalyzing;
 
   const onDragOver = (e: React.DragEvent) => {
@@ -1359,18 +1406,20 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
                   </span>
 
                   {/* Analyzing status indicator */}
-                  {(activeJob.status === "pending" || activeJob.status === "uploaded" || activeJob.status === "analyzing") && (
+                  {(activeJob.status === "pending" ||
+                    activeJob.status === "analyzing" ||
+                    (activeJob.status === "uploaded" && activeJob.isPaid)) && (
                     <Button size="sm" disabled variant="outline" className="text-xs">
                       <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" />
                       Analyzing (~{activeJob.analysisType === "dynamic" ? "3 mins" : "30s"})…
                     </Button>
                   )}
 
-                  {/* Ready for Payment Unlock - Exact requested format */}
-                  {activeJob.status === "done" && !activeJob.isPaid && (
+                  {/* Ready for Payment to Start Analysis */}
+                  {(activeJob.status === "uploaded" || activeJob.status === "done") && !activeJob.isPaid && (
                     <Button size="sm" onClick={handleGuestCheckout} disabled={paying}>
                       {paying ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" /> : <CreditCard className="h-3.5 w-3.5 mr-1.5" />}
-                      Pay ${activeJob.priceUsd || 40}(one credit) to Unlock PDF
+                      Pay ${activeJob.priceUsd || 40} to Start Analysis
                     </Button>
                   )}
 
@@ -1386,25 +1435,31 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
 
                   {/* Error state retry */}
                   {activeJob.status === "error" && (
-                    <Button size="sm" variant="destructive" onClick={reset}>
+                    <Button
+                      size="sm"
+                      variant={activeJob.isPaid ? "default" : "destructive"}
+                      onClick={activeJob.isPaid ? handleRetryPaidJob : reset}
+                    >
                       <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
-                      Try Again
+                      {activeJob.isPaid ? "Retry Analysis" : "Try Again"}
                     </Button>
                   )}
                 </div>
 
                 {/* Analysis in progress explanation */}
-                {(activeJob.status === "analyzing" || activeJob.status === "pending" || activeJob.status === "uploaded") && (
+                {(activeJob.status === "analyzing" ||
+                  activeJob.status === "pending" ||
+                  (activeJob.status === "uploaded" && activeJob.isPaid)) && (
                   <p className="rounded-lg bg-muted/40 px-3 py-2 text-xs text-muted-foreground leading-relaxed">
-                    The system is analyzing your application in the background (evaluating 80+ security rules and runtime patterns). Once complete, you can unlock and download the full security assessment PDF report.
+                    Payment confirmed. The system is analyzing your application in the background (evaluating 80+ security rules and runtime patterns). Once complete, you can download the full security assessment PDF report right here.
                   </p>
                 )}
 
-                {/* Report Ready: Completion Notice */}
-                {activeJob.status === "done" && !activeJob.isPaid && (
+                {/* Ready for Payment Notice */}
+                {(activeJob.status === "uploaded" || activeJob.status === "done") && !activeJob.isPaid && (
                   <div className="space-y-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs">
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-amber-400">🎉 Analysis Complete!</span>
+                      <span className="font-semibold text-amber-400">📦 File Verified — Ready for Payment</span>
                     </div>
 
                     <div className="rounded-md bg-background/60 p-3 border border-border space-y-1">
@@ -1413,7 +1468,7 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
                         <span className="capitalize">Mode: <strong className="text-foreground">{activeJob.analysisType}</strong></span>
                       </div>
                       <p className="text-muted-foreground text-xs pt-1">
-                        Analysis complete. Unlock to access the full security assessment PDF report (covering OWASP MASVS and Taiwan Mobile App Security Standards, decompiled findings, and remediation guidance).
+                        Your application binary has been uploaded and verified. Complete payment via NewebPay to start the security analysis and generate your full PDF report (covering OWASP MASVS and Taiwan Mobile App Security Standards).
                       </p>
                     </div>
 
@@ -1429,7 +1484,7 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
                     </div>
 
                     <p className="text-muted-foreground leading-relaxed">
-                      Click the button above to unlock via NewebPay and instantly download the full PDF report in English and Traditional Chinese.
+                      Click the button above to complete payment via NewebPay and automatically start your security assessment.
                     </p>
                   </div>
                 )}
@@ -1457,12 +1512,12 @@ const GuestUploader: React.FC<GuestUploaderProps> = ({ onSwitchToAuth }) => {
             </div>
           )}
 
-          {/* If unpaid done, give option to discard with 10-minute cooldown */}
-          {activeJob && activeJob.status === "done" && !activeJob.isPaid && (
+          {/* If unpaid uploaded/done, give option to discard with 10-minute cooldown */}
+          {activeJob && (activeJob.status === "uploaded" || activeJob.status === "done") && !activeJob.isPaid && (
             <div className="flex flex-col items-center gap-1.5 pt-1">
               <Button variant="ghost" size="sm" className="text-xs text-muted-foreground hover:text-destructive" onClick={handleDiscard}>
                 <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
-                Discard This Report & Enter 10-Min Cooldown
+                Discard This Upload & Reset
               </Button>
               <p className="text-[10px] text-muted-foreground text-center">
                 Notice: Discarding a completed report initiates a 10-minute cooldown before you can upload another application.

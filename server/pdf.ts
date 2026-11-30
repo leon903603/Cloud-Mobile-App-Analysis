@@ -62,13 +62,42 @@ export async function renderReportPdf(opts: {
     output_key: opts.outputKey,
   };
 
-  const out = await client.send(
-    new InvokeCommand({
-      FunctionName: targetFunction,
-      InvocationType: "RequestResponse",
-      Payload: Buffer.from(JSON.stringify(payload)),
-    }),
-  );
+  let out;
+  const MAX_ATTEMPTS = 6; // 1 initial attempt + up to 5 retries
+  const RETRY_DELAY_MS = 3000;
+  const MAX_PENDING_WAIT_MS = 18_000;
+  const deadline = Date.now() + MAX_PENDING_WAIT_MS;
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    try {
+      out = await client.send(
+        new InvokeCommand({
+          FunctionName: targetFunction,
+          InvocationType: "RequestResponse",
+          Payload: Buffer.from(JSON.stringify(payload)),
+        }),
+      );
+      break;
+    } catch (err: any) {
+      const status = err?.$metadata?.httpStatusCode;
+      const isPending =
+        err?.name === "CodeArtifactUserPendingException" ||
+        err?.name === "ResourceConflictException" ||
+        status === 409 ||
+        String(err?.message || "").includes("initializing your function");
+
+      const hasMoreAttempts = attempt + 1 < MAX_ATTEMPTS;
+      if (isPending && hasMoreAttempts && Date.now() + RETRY_DELAY_MS <= deadline) {
+        console.warn(`[PDF Lambda] ${targetFunction} is initializing (409 Pending), retrying in 3s (${attempt + 1}/${MAX_ATTEMPTS - 1})...`);
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!out) {
+    return { ok: false, error: "PDF Lambda invocation failed after pending retries" };
+  }
 
   if (out.FunctionError) {
     const detail = out.Payload ? Buffer.from(out.Payload).toString("utf-8") : "";
