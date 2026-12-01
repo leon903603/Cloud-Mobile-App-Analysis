@@ -348,6 +348,20 @@ export function createSandboxAdapter(deps?: SandboxAdapterDeps): SandboxAdapterP
                 }
               } else {
                 consecutive404Count = 0;
+                const errPayload = (await pollRes.json?.().catch(() => null)) as any;
+                const errStatus = typeof errPayload?.status === "string" ? errPayload.status.toLowerCase() : "";
+                if (
+                  errStatus === "failed" ||
+                  errStatus === "error" ||
+                  errPayload?.error ||
+                  (Array.isArray(errPayload?.errors) && errPayload.errors.length > 0)
+                ) {
+                  const detail =
+                    Array.isArray(errPayload?.errors) && errPayload.errors.length > 0
+                      ? errPayload.errors.join("; ")
+                      : errPayload?.error || `Dynamic analysis failed with HTTP ${pollRes.status}`;
+                  throw new SandboxExecutionError("analysis_failed", detail);
+                }
               }
               console.warn(`[Dynamic Sandbox] Polling ${asyncJobId} returned HTTP ${pollRes.status} (404 count: ${consecutive404Count}), retrying...`);
               continue;

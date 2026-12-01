@@ -600,8 +600,53 @@ async function runTests() {
     console.log("✓ Test 9: iOS dynamic AutoDetect flow, API key, phases and failures verified");
   }
 
+  // ── Test 10: Android Dynamic HTTP 500 Structured Failure Fail-Fast ───────
+  console.log("Testing Test 10: Android Dynamic HTTP 500 Fail-Fast...");
+  {
+    let pollAttempts = 0;
+    const failFastAdapter = createSandboxAdapter({
+      instanceId: "i-failfast",
+      pollIntervalMs: 5,
+      stopRetryDelayMs: 5,
+      timeoutMs: 2000,
+      ec2Send: async () => ({}),
+      waitUntilRunning: async () => ({}),
+      probeFn: async () => true,
+      downloadToTempFn: async () => "/tmp/app.apk",
+      createReadStreamFn: () => Buffer.from("PK"),
+      fetchFn: (async (url: string) => {
+        if (url.includes("/analyze_dynamic")) {
+          return { ok: true, status: 202, json: async () => ({ job_id: "job-500-ff" }) } as any;
+        }
+        if (url.includes("/job_status/job-500-ff")) {
+          pollAttempts++;
+          return {
+            ok: false,
+            status: 500,
+            json: async () => ({ status: "failed", errors: ["MONITORING_FAILED: test hang"] }),
+          } as any;
+        }
+        return { ok: false, status: 404 } as any;
+      }) as any,
+    });
+
+    await assert.rejects(
+      failFastAdapter.runDynamicAnalysis({
+        s3UploadKey: "uploads/u/app.apk",
+        filename: "app.apk",
+        fileHash: "f".repeat(64),
+      }),
+      (err: any) =>
+        err instanceof SandboxExecutionError &&
+        err.kind === "analysis_failed" &&
+        /MONITORING_FAILED: test hang/.test(err.message)
+    );
+    assert.strictEqual(pollAttempts, 1, "HTTP 500 with structured failed status must fail fast on first poll");
+    console.log("✓ Test 10: Android dynamic HTTP 500 structured failure fail-fast verified");
+  }
+
   console.log("==================================================");
-  console.log(" All SandboxAdapter Unit Tests Passed (9/9) ✅");
+  console.log(" All SandboxAdapter Unit Tests Passed (10/10) ✅");
   console.log("==================================================");
 }
 
