@@ -12,7 +12,7 @@
 │  Frida/ + APIMonitor-beta/ + pdf-generator/                          │
 │                                                                      │
 │  對外 Interface（固定契約）:                                          │
-│   1. POST /upload  （支援 application/vnd.android.package-archive）   │
+│   1. POST /upload  （libmagic 內容辨識支援 application/vnd.android.package-archive）│
 │   2. WS   /ws      （Start / auto / tauto）                          │
 │   3. GET  /result?format=json                                        │
 │   4. Product_PDF(payload)                                            │

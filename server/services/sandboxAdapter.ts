@@ -295,6 +295,7 @@ export function createSandboxAdapter(deps?: SandboxAdapterDeps): SandboxAdapterP
           const pollTimeoutMs = 30000;
 
           let consecutive404Count = 0;
+          let consecutive500Count = 0;
 
           while (!signal.aborted) {
             // Wait for interval while checking abort signal
@@ -339,6 +340,7 @@ export function createSandboxAdapter(deps?: SandboxAdapterDeps): SandboxAdapterP
 
             if (!pollRes.ok) {
               if (pollRes.status === 404) {
+                consecutive500Count = 0;
                 consecutive404Count++;
                 if (consecutive404Count >= 3) {
                   throw new SandboxExecutionError(
@@ -350,17 +352,29 @@ export function createSandboxAdapter(deps?: SandboxAdapterDeps): SandboxAdapterP
                 consecutive404Count = 0;
                 const errPayload = (await pollRes.json?.().catch(() => null)) as any;
                 const errStatus = typeof errPayload?.status === "string" ? errPayload.status.toLowerCase() : "";
+                const errorsList = Array.isArray(errPayload?.errors) ? errPayload.errors : [];
                 if (
                   errStatus === "failed" ||
                   errStatus === "error" ||
                   errPayload?.error ||
-                  (Array.isArray(errPayload?.errors) && errPayload.errors.length > 0)
+                  errorsList.length > 0
                 ) {
                   const detail =
-                    Array.isArray(errPayload?.errors) && errPayload.errors.length > 0
-                      ? errPayload.errors.join("; ")
+                    errorsList.length > 0
+                      ? errorsList.join("; ")
                       : errPayload?.error || `Dynamic analysis failed with HTTP ${pollRes.status}`;
                   throw new SandboxExecutionError("analysis_failed", detail);
+                }
+                if (pollRes.status === 500) {
+                  consecutive500Count++;
+                  if (consecutive500Count >= 3) {
+                    throw new SandboxExecutionError(
+                      "analysis_failed",
+                      `Dynamic analysis job ${asyncJobId} failed with repeated HTTP 500`
+                    );
+                  }
+                } else {
+                  consecutive500Count = 0;
                 }
               }
               console.warn(`[Dynamic Sandbox] Polling ${asyncJobId} returned HTTP ${pollRes.status} (404 count: ${consecutive404Count}), retrying...`);
@@ -368,6 +382,7 @@ export function createSandboxAdapter(deps?: SandboxAdapterDeps): SandboxAdapterP
             }
 
             consecutive404Count = 0;
+            consecutive500Count = 0;
 
             const pollData = (await pollRes.json()) as any;
             const pollStatus = typeof pollData?.status === "string" ? pollData.status.toLowerCase() : "";

@@ -23,7 +23,14 @@ def main():
     folder = Path(folder).resolve()
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     state = folder / (script.stem + '.pid.json')
-    previous = json.loads(state.read_text()) if state.exists() else None
+    previous = None
+    if state.exists():
+        try:
+            loaded = json.loads(state.read_text())
+            if isinstance(loaded, dict) and 'pid' in loaded:
+                previous = loaded
+        except (json.JSONDecodeError, OSError, ValueError):
+            previous = None
     if previous and identity(previous['pid']) == previous:
         if action == 'start':
             print(f'{script.name} already running with PID {previous["pid"]}')

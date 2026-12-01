@@ -642,7 +642,50 @@ async function runTests() {
         /MONITORING_FAILED: test hang/.test(err.message)
     );
     assert.strictEqual(pollAttempts, 1, "HTTP 500 with structured failed status must fail fast on first poll");
-    console.log("✓ Test 10: Android dynamic HTTP 500 structured failure fail-fast verified");
+
+    // Non-JSON / empty HTTP 500 fails fast after 3 consecutive 500s instead of looping to hard timeout
+    let html500Attempts = 0;
+    const html500Adapter = createSandboxAdapter({
+      instanceId: "i-html500",
+      pollIntervalMs: 5,
+      stopRetryDelayMs: 5,
+      timeoutMs: 2000,
+      ec2Send: async () => ({}),
+      waitUntilRunning: async () => ({}),
+      probeFn: async () => true,
+      downloadToTempFn: async () => "/tmp/app.apk",
+      createReadStreamFn: () => Buffer.from("PK"),
+      fetchFn: (async (url: string) => {
+        if (url.includes("/analyze_dynamic")) {
+          return { ok: true, status: 202, json: async () => ({ job_id: "job-html-500" }) } as any;
+        }
+        if (url.includes("/job_status/job-html-500")) {
+          html500Attempts++;
+          return {
+            ok: false,
+            status: 500,
+            json: async () => {
+              throw new SyntaxError("Unexpected token < in JSON");
+            },
+          } as any;
+        }
+        return { ok: false, status: 404 } as any;
+      }) as any,
+    });
+
+    await assert.rejects(
+      html500Adapter.runDynamicAnalysis({
+        s3UploadKey: "uploads/u/app.apk",
+        filename: "app.apk",
+        fileHash: "e".repeat(64),
+      }),
+      (err: any) =>
+        err instanceof SandboxExecutionError &&
+        err.kind === "analysis_failed" &&
+        /repeated HTTP 500/.test(err.message)
+    );
+    assert.strictEqual(html500Attempts, 3, "Non-JSON HTTP 500 must fail fast after 3 attempts");
+    console.log("✓ Test 10: Android dynamic HTTP 500 fail-fast (JSON + repeated non-JSON) verified");
   }
 
   console.log("==================================================");
