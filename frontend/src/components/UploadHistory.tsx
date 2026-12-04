@@ -11,7 +11,6 @@ import {
 } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
 import { getIdToken } from "../firebase/auth";
-import { auth } from "../firebase/config";
 import PackedApkNotice from "./PackedApkNotice";
 import { DynamicConfirmModal } from "./DynamicConfirmModal";
 
@@ -186,8 +185,8 @@ const UploadHistory: React.FC<UploadHistoryProps> = ({ refreshSignal, onCreditsC
   // Fetch upload history from backend
   const fetchUploads = async () => {
     try {
-      // Ensure token is fresh
-      const token = await auth.currentUser?.getIdToken(true);  // Force token refresh
+      // Reuse cached Firebase ID token (SDK auto-refreshes before expiry)
+      const token = await getIdToken();
     
       if (!token) {
         console.error("No valid token found.");
