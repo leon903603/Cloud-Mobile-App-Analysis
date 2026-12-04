@@ -19,10 +19,13 @@ import requests
 import websockets
 from werkzeug.utils import secure_filename
 
-ROOT = Path(__file__).resolve().parents[1]
+ADAPTER_DIR = Path(__file__).resolve().parent
+ROOT = ADAPTER_DIR.parent
+ENGINE_DIR = Path(os.environ['ENGINE_DIR']).resolve() if os.environ.get('ENGINE_DIR') else ROOT
 CORE_URL = os.environ.get('DYNAMIC_CORE_URL', 'http://127.0.0.1:8080').rstrip('/')
 DEVICEID = os.environ.get('DEVICEID', '172.27.0.6:5555')
-ARTIFACT_DIR = Path(os.environ.get('WRAPPER_ARTIFACT_DIR', str(ROOT / 'var' / 'jobs')))
+_DEFAULT_ARTIFACT_ROOT = ADAPTER_DIR if os.environ.get('ENGINE_DIR') else ROOT
+ARTIFACT_DIR = Path(os.environ.get('WRAPPER_ARTIFACT_DIR', str(_DEFAULT_ARTIFACT_ROOT / 'var' / 'jobs')))
 CLEANUP = os.environ.get('WRAPPER_CLEANUP', '1') == '1'
 PHASE_TIMEOUT = float(os.environ.get('WRAPPER_PHASE_TIMEOUT', '180'))
 BLOCKED = {'BLOCKED_BY_ROOT_DETECTION', 'BLOCKED_BY_EMULATOR_DETECTION'}
@@ -136,7 +139,7 @@ def validate_report(payload):
 
 
 def render_pdf(payload):
-    module_path = ROOT / 'pdf-generator' / 'app' / 'report.py'
+    module_path = ENGINE_DIR / 'pdf-generator' / 'app' / 'report.py'
     spec = importlib.util.spec_from_file_location('dynamic_pdf_report', module_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

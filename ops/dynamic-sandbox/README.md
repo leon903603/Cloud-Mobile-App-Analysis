@@ -41,33 +41,36 @@
 
 ## 二、檔案說明
 
-| 檔案 | 對應 EC2 路徑 | 用途 |
+| 檔案 | 對應 EC2 路徑（零覆蓋平行目錄） | 用途 |
 |---|---|---|
-| `start_all.sh` | `/home/ubuntu/cmaa-dynamic-sandbox/start_all.sh` | EC2 冷啟動腳本（IMDS IPv4/IPv6 隔離、清空殘留檔、Redroid + ADB + `webapp.py` + `wrapper.py`） |
-| `wrapper.py` | `/home/ubuntu/cmaa-dynamic-sandbox/ws_wrapper/wrapper.py` | 雲端 HTTP 非同步包裝層（`:5002`，`/health`、`/analyze_dynamic?async=true`、`/job_status/<id>`） |
-| `service_process.py` | `/home/ubuntu/cmaa-dynamic-sandbox/tools/service_process.py` | 受管背景行程啟動器（啟動時自動清理過期 `.pid.json`） |
-| `cmaa-dynamic.env.example` | `/etc/cmaa-dynamic.env` | EC2 systemd `EnvironmentFile` 範本 |
+| `start_all.sh` | `/home/ubuntu/cmaa-dynamic-adapter/start_all.sh` | EC2 冷啟動腳本（透過 `ENGINE_DIR` 指向唯讀引擎目錄，不覆蓋任何上游檔案） |
+| `wrapper.py` | `/home/ubuntu/cmaa-dynamic-adapter/wrapper.py` | 雲端 HTTP 非同步包裝層（`:5002`，`/health`、`/analyze_dynamic?async=true`、`/job_status/<id>`） |
+| `service_process.py` | `/home/ubuntu/cmaa-dynamic-adapter/service_process.py` | 受管背景行程啟動器（啟動時自動清理過期 `.pid.json`） |
+| `deploy_dynamic_sandbox.sh` | 本機執行部署 | 預檢（契約/行為測試 + 語法檢查）→ EC2 備份 → 雙目錄同步 → `--check` → `/health` 驗證 → 失敗自動回滾 |
+| `cmaa-dynamic.env.example` | `/etc/cmaa-dynamic.env` | EC2 systemd `EnvironmentFile` 範本（含 `ENGINE_DIR=/home/ubuntu/android-detection-system`） |
 
 ---
 
-## 三、使用方法（部署與更新流程）
+## 三、使用方法（Zero-Overlay 平行目錄部署流程）
 
 ### 1. 首次在 EC2 設定環境變數與 Systemd
-將 `cmaa-dynamic.env.example` 複製為 `/etc/cmaa-dynamic.env`，並確認 `/etc/systemd/system/cmaa-sandbox.service` 包含：
+將 `cmaa-dynamic.env.example` 複製為 `/etc/cmaa-dynamic.env`（確認 `ENGINE_DIR` 指向唯讀引擎目錄），並確認 `/etc/systemd/system/cmaa-sandbox.service` 包含：
 ```ini
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 User=ubuntu
 EnvironmentFile=/etc/cmaa-dynamic.env
-ExecStart=/bin/bash /home/ubuntu/cmaa-dynamic-sandbox/start_all.sh
+ExecStart=/bin/bash /home/ubuntu/cmaa-dynamic-adapter/start_all.sh
 ```
 
-### 2. 更新動態分析引擎時
-1. 從 `android-detection-system` 拉取實驗室最新的 **Core Engine**（`Frida/`、`APIMonitor-beta/`、`pdf-generator/`），確認 `/upload` 允許 `application/vnd.android.package-archive`。
-2. 將本目錄（`ops/dynamic-sandbox/`）的 `start_all.sh`、`wrapper.py`、`service_process.py` 覆蓋至對應路徑（不讓上游覆寫這 3 個雲端檔案）。
-3. 執行開機前檢查：
+### 2. 更新動態分析引擎或 Cloud Adapter 時
+核心引擎目錄（`/home/ubuntu/android-detection-system`）維持完全唯讀，可直接 `git pull --ff-only`，不覆蓋任何檔案：
+1. 本機執行預檢（測試 + 語法檢查）：
    ```bash
-   DYNAMIC_ENV_FILE=/etc/cmaa-dynamic.env bash /home/ubuntu/cmaa-dynamic-sandbox/start_all.sh --check
+   bash ops/dynamic-sandbox/deploy_dynamic_sandbox.sh --check-only
    ```
-4. 執行一次「關機 → 冷啟動」實測，確認 `cmaa-server` 可在 90 秒內取得 `http://172.31.22.42:5002/health` `200 OK`，並實測一顆 APK 確認產出英文卸標 PDF 後關機。
+2. 執行自動化部署（含 EC2 備份、雙目錄同步、`--check` 預檢、重啟、`http://172.31.22.42:5002/health` 驗證與失敗自動回滾）：
+   ```bash
+   EC2_SSH_TARGET=ubuntu@<EC2_HOST> bash ops/dynamic-sandbox/deploy_dynamic_sandbox.sh
+   ```
