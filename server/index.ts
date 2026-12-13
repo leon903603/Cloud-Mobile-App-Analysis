@@ -10,6 +10,7 @@ import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import serviceAccount from "./serviceAccountKey.json";
 import { User } from "./models/User";
 import express, { Request, Response, NextFunction } from "express";
+import rateLimit from "express-rate-limit";
 import multer from "multer";
 import fs from "fs";
 import os from "os";
@@ -91,6 +92,36 @@ const verifyToken = async (req: AuthRequest, res: Response, next: NextFunction) 
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", true);
+
+const getClientIp = (req: Request): string =>
+  (req.headers["cf-connecting-ip"] as string) || req.ip || "unknown";
+
+const generalApiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: getClientIp,
+  message: { error: "Too many requests, please try again later." },
+});
+
+const heavyActionLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: getClientIp,
+  message: { error: "Too many upload or analysis requests, please slow down." },
+});
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: getClientIp,
+  message: { error: "Too many authentication attempts, please try again later." },
+});
 
 // Defense-in-depth HTTP security headers (ADR 0002 & Pentest Remediation)
 app.use((_req: Request, res: Response, next: NextFunction) => {
@@ -241,7 +272,7 @@ async function verifyFirebasePassword(
 }
 
 // ADR-0006: Server-Enforced Turnstile Guarded Authentication
-app.post("/api/auth/login", async (req: Request, res: Response) => {
+app.post("/api/auth/login", authLimiter, async (req: Request, res: Response) => {
   const { email, password, turnstileToken } = req.body ?? {};
   if (!email || !password) {
     return res.status(400).json({ error: "Email and password are required." });
@@ -268,7 +299,7 @@ app.post("/api/auth/login", async (req: Request, res: Response) => {
   }
 });
 
-app.post("/api/auth/register", async (req: Request, res: Response) => {
+app.post("/api/auth/register", authLimiter, async (req: Request, res: Response) => {
   const { email, password, turnstileToken } = req.body ?? {};
   if (!email || !password || password.length < 6) {
     return res.status(400).json({ error: "Valid email and password (min 6 chars) are required." });
@@ -382,7 +413,7 @@ function attachCredentials(row: FileMetaRow, body: any): Record<string, unknown>
 }
 
 // Upload file. Free — a credit is charged per analysis, not per upload.
-app.post("/upload", verifyToken, requireCredits, upload.single("file"), async (req: AuthRequest, res: Response) => {
+app.post("/upload", heavyActionLimiter, verifyToken, requireCredits, upload.single("file"), async (req: AuthRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ message: "Unauthorized" });
 
   const file = req.file;
@@ -458,7 +489,7 @@ app.post("/upload", verifyToken, requireCredits, upload.single("file"), async (r
 });
 
 // List uploads for each user
-app.get("/uploads", verifyToken, async (req: AuthRequest, res: Response) => {
+app.get("/uploads", generalApiLimiter, verifyToken, async (req: AuthRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ error: "Unauthorized" });
 
   console.log("User UID from request:", req.user.uid); // Log UID from the request
@@ -548,7 +579,7 @@ app.delete("/uploads/:id", verifyToken, async (req: AuthRequest, res: Response) 
 });
 
 // Check for duplicate file
-app.post("/check-hash", verifyToken, async (req: AuthRequest, res: Response) => {
+app.post("/check-hash", generalApiLimiter, verifyToken, async (req: AuthRequest, res: Response) => {
   console.log("Received request at /check-hash"); // Add this log for debugging
 
   if (!req.user) {
@@ -788,28 +819,28 @@ function analyzeHandler(opts: {
   };
 }
 
-app.post("/ios-static-analyze", verifyToken, analyzeHandler({
+app.post("/ios-static-analyze", heavyActionLimiter, verifyToken, analyzeHandler({
   analysisType: "static",
   extension: ".ipa",
   label: "iOS Static Analysis",
   run: analyzeIOSStatic,
 }));
 
-app.post("/android-static-analyze", verifyToken, analyzeHandler({
+app.post("/android-static-analyze", heavyActionLimiter, verifyToken, analyzeHandler({
   analysisType: "static",
   extension: ".apk",
   label: "Android Static Analysis",
   run: analyzeAndroidStatic,
 }));
 
-app.post("/android-dynamic-analyze", verifyToken, analyzeHandler({
+app.post("/android-dynamic-analyze", heavyActionLimiter, verifyToken, analyzeHandler({
   analysisType: "dynamic",
   extension: ".apk",
   label: "Android Dynamic Analysis",
   run: analyzeAndroidDynamic,
 }));
 
-app.post("/ios-dynamic-analyze", verifyToken, analyzeHandler({
+app.post("/ios-dynamic-analyze", heavyActionLimiter, verifyToken, analyzeHandler({
   analysisType: "dynamic",
   extension: ".ipa",
   label: "iOS Dynamic Analysis",
@@ -868,7 +899,7 @@ app.post("/generate-report", verifyToken, async (req: AuthRequest, res: Response
   }
 });
 
-app.patch("/retry", verifyToken, async (req: AuthRequest, res: Response) => {
+app.patch("/retry", heavyActionLimiter, verifyToken, async (req: AuthRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ error: "Unauthorized" });
 
   const { hash, type } = req.body;
@@ -930,7 +961,7 @@ app.get("/api/me", verifyToken, async (req: AuthRequest, res: Response) => {
   }
 });
 
-app.get("/api/getCredits", verifyToken, async (req: AuthRequest, res: Response) => {
+app.get("/api/getCredits", generalApiLimiter, verifyToken, async (req: AuthRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ error: "Unauthorized" });
 
   try {
