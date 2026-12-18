@@ -340,14 +340,14 @@
         "desc": "Audits WebView security configuration. This check focuses on three real WebView risk patterns:\n\nSeverity:\n- CRITICAL: setAllowFileAccessFromFileURLs(true) -> JavaScript loaded from file:// URLs can access local App files. Combined with arbitrary URL loading this is a direct local file read primitive.\n- CRITICAL: setAllowUniversalAccessFromFileURLs(true) -> JavaScript loaded from file:// URLs bypasses Same-Origin Policy and can read content from any origin (http/https/file). Equivalent to a JS sandbox escape.\n- WARNING: setJavaScriptEnabled(true) AND loadUrl(variable) in the same method -> JS is enabled while the loaded URL is dynamic (likely from user input, Intent extra, or network). High XSS risk.\n\nNOT reported (avoid noise):\n- setJavaScriptEnabled(true) alone (standard WebView usage)\n- loadUrl(const string) alone (trusted content)\n\nFuture work (not in this version):\n- addJavascriptInterface with minSdkVersion < 17 check (reflection RCE, CVE-2012-6636)\n- setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW)\n- setWebContentsDebuggingEnabled(true) in release builds\n- Cross-method dataflow tracking for loadUrl source\n\nRef: https://developer.android.com/reference/android/webkit/WebSettings"
     },
     "AS-lab035": {
-        "title": "Certificate Pinning Missing Detection",
+        "title": "Certificate Pinning Check",
         "mas": "4.1.4.2.2",
         "mast": "",
-        "real_mstg": "MSTG-NETWORK-4",
-        "owasp_mobile": "M3",
+        "real_mstg": "MASVS-NETWORK-1|MASVS-NETWORK-2",
+        "owasp_mobile": "M5",
         "level": "WARNING",
         "cve": "",
-        "desc": "This app does not implement Certificate Pinning. The absence of certificate pinning may make the application vulnerable to Man-in-the-Middle (MITM) attacks, where attackers can intercept or tamper with communications between the app and server.\n\nRecommended implementations:\n1. Use Network Security Config (Android 7.0+): Create network_security_config.xml in res/xml/ and configure <pin-set>\n2. Code-based implementation: Such as OkHttp's CertificatePinner or custom TrustManager\n\nReferences:\n- OWASP Mobile Security Testing Guide (MSTG-NETWORK-4)\n- https://developer.android.com/training/articles/security-config"
+        "desc": "Without certificate pinning, attackers can intercept and alter traffic with a user-installed or mis-issued certificate (man-in-the-middle).\n\nPasses when: an effective <pin-set> or bundled-certificate trust, OkHttp CertificatePinner, TrustKit, Cronet or pin strings in code, native libraries or configs, a custom TrustManager that compares the certificate and rejects mismatches, or a TrustManager built only from bundled certificates; so do apps without the INTERNET permission. Fails when: a TrustManager accepts every certificate, a pin-set is bypassed by overridePins, or no pinning is found (expired or empty pin-sets do not count). Not evaluated: an unclear custom TrustManager, app KeyStore or bundled certificate file, Flutter / React Native / Xamarin, or hidden code.\n\nFix: add a <pin-set> with a backup pin and expiration date, or use OkHttp CertificatePinner; never accept every certificate.\n\nLimitation: domain coverage is not checked; the server certificate (validity, revocation, subject names) is not in the APK; verify it separately.\n\nRef: https://mas.owasp.org/MASVS/controls/MASVS-NETWORK-2/ | https://developer.android.com/privacy-and-security/security-config#CertificatePinning"
     },
     "AS-lab036": {
         "title": "Intent Redirection Vulnerability Detection",
@@ -670,14 +670,14 @@
         "desc": "The app has no way to confirm who the user is, so anyone holding the phone can use the app's features and data.\n\nPasses when the app's own code calls biometric, device credential, login SDK or OTP APIs (the call must trace back to the app's own code within 4 levels), or the app has its own login screen (account and password fields, or a screen named login). Fails when the app's code is visible and none is found. Only login-named screens, authentication calls not traceable to app code, SDK password dialogs, or apps whose code is not visible are reported as Not evaluated.\n\nFix: provide a login mechanism such as account and password, biometrics or OTP, and allow access to the app's features and data only after the user is verified.\n\nLimitation: web logins, custom secure keyboards and server-only checks are not visible; when users are actually asked to authenticate cannot be confirmed.\n\nRef: https://mas.owasp.org/MASVS/controls/MASVS-AUTH-1/ | https://developer.android.com/identity/sign-in/biometric-auth"
     },
     "AS-lab069": {
-        "title": "Overlay Attack (Tapjacking) Prevention Detection",
+        "title": "Screen Overlay Attack Protection Check",
         "mas": "4.1.5.1.3",
         "mast": "",
-        "real_mstg": "MSTG-PLATFORM-9",
-        "owasp_mobile": "M1",
+        "real_mstg": "MASVS-PLATFORM-3",
+        "owasp_mobile": "M8",
         "level": "WARNING",
         "cve": "",
-        "desc": "Overlay Attack (also known as Tapjacking) is an attack where a malicious app draws an overlay on top of a legitimate app to trick users into tapping on hidden UI elements. This can lead to unintended actions such as granting permissions, making purchases, or revealing sensitive information.\n\nTo prevent this attack, developers should set the 'android:filterTouchesWhenObscured' attribute to 'true' on sensitive UI elements in the AndroidManifest.xml or layout files. When this attribute is enabled, the view will not receive touch events when the view's window is obscured by another visible window.\n\nIf this protection is not implemented, the app may be vulnerable to clickjacking attacks where users unknowingly perform actions they did not intend to."
+        "desc": "A malicious app can draw a transparent or disguised window over the app to trick users into tapping (tapjacking).\n\nPasses when: the app's own code, layouts or themes have any overlay protection or warning: filterTouchesWhenObscured=\"true\" in a layout, style or theme, a setFilterTouchesWhenObscured call, an onFilterTouchEventForSecurity override, setHideOverlayWindows or freeRASP Talsec.blockOverlayWindows(true) with the HIDE_OVERLAY_WINDOWS permission, or a check of the touch event's obscured flag; calls passing false do not count. Fails when none is found. Not evaluated: code that only looks for apps able to draw over other apps, Flutter / React Native / Xamarin apps, or app code not visible.\n\nFix: set filterTouchesWhenObscured=\"true\" on sensitive screens (login, transfer, authorization), or call setHideOverlayWindows(true) on Android 12+.\n\nLimitation: any one protection is enough to pass; whether it covers every sensitive screen is not confirmed; library screens are not counted.\n\nRef: https://mas.owasp.org/MASVS/controls/MASVS-PLATFORM-3/ | https://developer.android.com/privacy-and-security/risks/tapjacking"
     },
     "AS-lab070": {
         "title": "User Right to Refuse Sensitive Data Collection — Runtime Permission Mechanism Detection",

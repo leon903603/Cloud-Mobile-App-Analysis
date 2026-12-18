@@ -3406,50 +3406,55 @@ Vulnerable Codes:""", ["SSL_Security"])
                     cls, f.get('method', ''), f.get('api', ''), f.get('reason', '')))
 
     # ------------------------------------------------------------------------
-    # [lab_035] - Check Certificate Pinning:
-
-    lab_035Response = get_androguard('/lab035')
-
-    if lab_035Response and lab_035Response.get('has_finding') == True:
-        print("lab_035 pass - Certificate Pinning implementation found")
-    else:
-        print("lab_035 DETECTED - Certificate Pinning is missing (security concern)")
+    # [AS-lab035] 4.1.4.2.2 憑證綁定 (Certificate Pinning)
+    # WARNING -> 寫入 (Failed); NOT_EVALUATED -> 報告顯示 Not evaluated; PASS (有綁定或沒有網路權限) -> 不寫入
+    result_lab035 = get_androguard('/lab035')
+    if isinstance(result_lab035, dict) and result_lab035.get('verdict') == 'WARNING':
         writer.startWriter(
             "CERTIFICATE_PINNING_MISSING", LEVEL_WARNING,
-            u"[AS-lab035] Certificate Pinning 憑證固定缺失檢測 (靜態分析)",
-            u"[靜態分析限制說明]\n" + \
-            u"此分析結果基於靜態程式碼檢測,無法偵測以下情況:\n" + \
-            u"- 程式碼混淆後的實作\n" + \
-            u"- 動態載入的憑證固定邏輯\n" + \
-            u"- 自訂或第三方框架的特殊實作方式\n" + \
-            u"- Native code (JNI) 層級的實作\n" + \
-            u"建議搭配動態分析 (如 Frida hook SSLContext/TrustManager) 進行驗證。\n\n" + \
-            u"[檢測結果]\n" + \
-            u"未偵測到常見的 Certificate Pinning 實作。缺少憑證固定可能使應用程式容易受到中間人攻擊 (Man-in-the-Middle Attack)。\n\n" + \
-            u"[建議實作方式]\n" + \
-            u"1. 使用 Network Security Config (Android 7.0+): 在 res/xml/ 目錄下建立 network_security_config.xml 並設定 <pin-set>\n" + \
-            u"2. 使用程式碼實作: 如 OkHttp 的 CertificatePinner 或自訂 TrustManager\n\n" + \
-            u"[參考資料]\n" + \
-            u"- OWASP Mobile Security Testing Guide (MSTG-NETWORK-4)\n" + \
-            u"- https://developer.android.com/training/articles/security-config\n" + \
-            u" || " + \
-            u"[Static Analysis Limitations]\n" + \
-            u"This analysis is based on static code detection and cannot detect:\n" + \
-            u"- Implementations hidden by code obfuscation\n" + \
-            u"- Dynamically loaded certificate pinning logic\n" + \
-            u"- Custom or third-party framework implementations\n" + \
-            u"- Native code (JNI) level implementations\n" + \
-            u"It is recommended to verify with dynamic analysis (e.g., Frida hooking SSLContext/TrustManager).\n\n" + \
-            u"[Detection Result]\n" + \
-            u"No common Certificate Pinning implementation detected. The absence of certificate pinning may make the application vulnerable to Man-in-the-Middle (MITM) attacks.\n\n" + \
-            u"[Recommended Implementations]\n" + \
-            u"1. Use Network Security Config (Android 7.0+): Create network_security_config.xml in res/xml/ and configure <pin-set>\n" + \
-            u"2. Code-based implementation: Such as OkHttp's CertificatePinner or custom TrustManager\n\n" + \
-            u"[References]\n" + \
-            u"- OWASP Mobile Security Testing Guide (MSTG-NETWORK-4)\n" + \
-            u"- https://developer.android.com/training/articles/security-config",
-            ["CertificatePinning", "NetworkSecurity", "MITM-Risk", "StaticAnalysis"])
-  
+            u"[AS-lab035][MAS-4.1.4.2.2][MASVS-NETWORK-2][M5] 憑證綁定檢查",
+            u"App 未做憑證綁定（Certificate Pinning）時，攻擊者用使用者安裝或冒發的憑證就能攔截、竄改 App 與伺服器的通訊（中間人攻擊）。" u"\n\n"
+            u"判定：Network Security Config 有生效的 <pin-set> 或只信任 App 內附的憑證，App 的程式碼、native 函式庫或設定檔使用 OkHttp CertificatePinner、TrustKit、Cronet 或 pin 字串，自訂 TrustManager 比對憑證並拒絕不符者，或只用內附憑證建立 TrustManager，即符合；App 沒有申請網路權限（不會連線）也符合。自訂 TrustManager 接受所有憑證、pin-set 被 overridePins 略過，或都沒有綁定（已過期或沒有 pin 的不算），即不符合。自訂 TrustManager 看不出是否比對、App 自己的 KeyStore 或內附憑證檔、Flutter / React Native / Xamarin App，或看不到 App 程式碼的，列為 Not evaluated。" u"\n\n"
+            u"修正：在 Network Security Config 對 App 連線的網域設定 <pin-set>（含備用 pin 與到期日），或使用 OkHttp CertificatePinner；不要使用接受所有憑證的 TrustManager。" u"\n\n"
+            u"限制：只確認是否有綁定，不確認是否涵蓋所有連線網域；伺服器憑證本身（有效期、是否註銷、主體名稱與主體別名是否包含連線網域）不在 APK 中，需另行驗證。" u"\n\n"
+            u"參考: https://mas.owasp.org/MASVS/controls/MASVS-NETWORK-2/ | https://developer.android.com/privacy-and-security/security-config#CertificatePinning"
+            + "||" +
+            u"Without certificate pinning, attackers can intercept and alter traffic with a user-installed or mis-issued certificate (man-in-the-middle)." u"\n\n"
+            u"Passes when: an effective <pin-set> or bundled-certificate trust, OkHttp CertificatePinner, TrustKit, Cronet or pin strings in code, native libraries or configs, a custom TrustManager that compares the certificate and rejects mismatches, or a TrustManager built only from bundled certificates; so do apps without the INTERNET permission. Fails when: a TrustManager accepts every certificate, a pin-set is bypassed by overridePins, or no pinning is found (expired or empty pin-sets do not count). Not evaluated: an unclear custom TrustManager, app KeyStore or bundled certificate file, Flutter / React Native / Xamarin, or hidden code." u"\n\n"
+            u"Fix: add a <pin-set> with a backup pin and expiration date, or use OkHttp CertificatePinner; never accept every certificate." u"\n\n"
+            u"Limitation: domain coverage is not checked; the server certificate (validity, revocation, subject names) is not in the APK; verify it separately." u"\n\n"
+            u"Ref: https://mas.owasp.org/MASVS/controls/MASVS-NETWORK-2/ | https://developer.android.com/privacy-and-security/security-config#CertificatePinning",
+            [u"CertificatePinning", u"Network"])
+        reason_035 = result_lab035.get('reason', '')
+        if reason_035.startswith('custom TrustManager accepts'):
+            _write_detail(u"Custom TrustManager accepts every server certificate (checkServerTrusted is empty)")
+            for t in result_lab035.get('accept_all', []):
+                _write_detail(u"[TrustManager] %s" % t)
+        elif reason_035.startswith('pin-set can be bypassed'):
+            _write_detail(u"pin-set can be bypassed: trust-anchors set overridePins=\"true\"")
+            for ps in result_lab035.get('overridden', []):
+                _write_detail(u"[pin-set] %s %s: overridePins on %s" % (
+                    ps.get('file', ''), u", ".join(ps.get('domains', [])[:3]), u", ".join(ps.get('override', []))))
+        else:
+            _write_detail(u"No certificate pinning found in the Network Security Config or app code")
+        for ps in result_lab035.get('inactive', []):
+            _write_detail(u"[pin-set] %s %s: %s (not enforced)" % (
+                ps.get('file', ''), u", ".join(ps.get('domains', [])[:3]),
+                (u"expired on %s" % ps.get('expiration')) if ps.get('status') == 'expired' else u"no pins"))
+    elif isinstance(result_lab035, dict) and result_lab035.get('verdict') == 'NOT_EVALUATED':
+        review_035 = result_lab035.get('review', {})
+        lines_035 = [(u"[KeyStore] %s" if u"KeyStore" in t else u"[TrustManager] %s") % t for t in review_035.get('trust_managers', [])]
+        lines_035 += [u"[certificate file] %s" % f for f in review_035.get('cert_files', [])]
+        reason_035 = result_lab035.get('reason', '')
+        if reason_035.startswith('app code not visible'):
+            _review_required('AS-lab035', u"the app's own code is not visible (the app may be packed), so certificate pinning cannot be checked. Confirm pinning on the unpacked app.", [])
+        elif reason_035.startswith('custom TrustManager'):
+            _review_required('AS-lab035', u"the app checks server certificates with its own TrustManager, KeyStore or bundled certificate files, but whether it compares them could not be confirmed. Confirm that the code below only accepts your server's certificate (or public key) and rejects all others.", lines_035)
+        else:
+            _review_required('AS-lab035', u"%s. Confirm certificate pinning in that layer (e.g. the framework's HTTP client settings)." % reason_035, lines_035)
+    elif not isinstance(result_lab035, dict):
+        _review_required('AS-lab035', u"the analysis service returned no result.", [])
+
     # ------------------------------------------------------------------------
     # [lab_036] - Intent Redirection vulnerability detection
 
@@ -5499,26 +5504,43 @@ Please modify or remove any weaknesses in the program:""", ["SSL_Security"])
 
     #----------------------------------------------------------------
     
-    # [lab_069] Detect Overlay Attack prevention (Tapjacking)
-    # Check if filterTouchesWhenObscured is set to true in AndroidManifest.xml
-    # This attribute prevents overlay attacks by ignoring touch events when the view is obscured
-
-    lab069Result = get_androguard('/lab_069')
-
-    if lab069Result and lab069Result.get('has_finding') == True:
-        print("Lab69 pass")
-    else:
-        print("Have Overlay Attack issue by the lab69")
-        # 可能存在 Overlay Attack (Tapjacking) 風險
+    # [AS-lab069] 4.1.5.1.3 螢幕覆蓋攻擊防護
+    # WARNING -> 寫入 (Failed); NOT_EVALUATED -> 報告顯示 Not evaluated; PASS -> 不寫入
+    result_lab069 = get_androguard('/lab_069')
+    if isinstance(result_lab069, dict) and result_lab069.get('verdict') == 'WARNING':
         writer.startWriter(
             "OVERLAY_ATTACK_PREVENTION", LEVEL_WARNING,
-            u"[AS-lab069][MAS V4.0 4.1.5.1.3] Overlay Attack (Tapjacking) 防護檢測",
-            u"此 app 未偵測到設定 filterTouchesWhenObscured=\"true\"，可能存在 Overlay Attack (Tapjacking) 風險。建議在敏感 UI 元件中設定此屬性。\n 參考: https://developer.android.com/privacy-and-security/risks/tapjacking?hl=zh-tw#risk_full_occlusion " + "||" + \
-            u"This app does not have filterTouchesWhenObscured=\"true\" set. It may be vulnerable to Overlay Attack (Tapjacking). Consider setting this attribute on sensitive UI elements.\n refer to: https://developer.android.com/privacy-and-security/risks/tapjacking#risk_full_occlusion",
-            ["Overlay", "Tapjacking", "Security"])
-        writer.write(u"filterTouchesWhenObscured=\"true\" not found ! ")
-    
-    
+            u"[AS-lab069][MAS-4.1.5.1.3][MASVS-PLATFORM-3][M8] 螢幕覆蓋攻擊防護檢查",
+            u"惡意 App 可用透明或偽裝的視窗蓋在畫面上，誘騙使用者點擊（螢幕覆蓋攻擊 / Tapjacking）。" u"\n\n"
+            u"判定：App 自己的程式碼、使用的 layout 與 theme 有任一覆蓋攻擊防護或警示（layout、style 或 theme 設 filterTouchesWhenObscured=\"true\"、呼叫 setFilterTouchesWhenObscured、覆寫 onFilterTouchEventForSecurity、宣告 HIDE_OVERLAY_WINDOWS 權限並呼叫 setHideOverlayWindows 或 freeRASP 的 Talsec.blockOverlayWindows(true)、檢查觸控事件的「畫面被遮住」旗標）即符合，明確傳入 false 的不算；都沒有即不符合。只找到程式碼在找出可覆蓋畫面的 App（無法確認是否警示使用者）、Flutter / React Native / Xamarin App，或看不到 App 程式碼的，列為 Not evaluated。" u"\n\n"
+            u"修正：在登入、轉帳、授權等敏感畫面設定 filterTouchesWhenObscured=\"true\"，或在 Android 12 以上呼叫 setHideOverlayWindows(true)。" u"\n\n"
+            u"限制：找到任一防護即符合，不確認是否涵蓋所有敏感畫面；函式庫自己的畫面不納入。" u"\n\n"
+            u"參考: https://mas.owasp.org/MASVS/controls/MASVS-PLATFORM-3/ | https://developer.android.com/privacy-and-security/risks/tapjacking"
+            + "||" +
+            u"A malicious app can draw a transparent or disguised window over the app to trick users into tapping (tapjacking)." u"\n\n"
+            u"Passes when: the app's own code, layouts or themes have any overlay protection or warning: filterTouchesWhenObscured=\"true\" in a layout, style or theme, a setFilterTouchesWhenObscured call, an onFilterTouchEventForSecurity override, setHideOverlayWindows or freeRASP Talsec.blockOverlayWindows(true) with the HIDE_OVERLAY_WINDOWS permission, or a check of the touch event's obscured flag; calls passing false do not count. Fails when none is found. Not evaluated: code that only looks for apps able to draw over other apps, Flutter / React Native / Xamarin apps, or app code not visible." u"\n\n"
+            u"Fix: set filterTouchesWhenObscured=\"true\" on sensitive screens (login, transfer, authorization), or call setHideOverlayWindows(true) on Android 12+." u"\n\n"
+            u"Limitation: any one protection is enough to pass; whether it covers every sensitive screen is not confirmed; library screens are not counted." u"\n\n"
+            u"Ref: https://mas.owasp.org/MASVS/controls/MASVS-PLATFORM-3/ | https://developer.android.com/privacy-and-security/risks/tapjacking",
+            [u"Overlay", u"Tapjacking"])
+        _write_detail(u"No overlay protection found in app code, layouts, styles or themes")
+        for r in result_lab069.get('ignored', []):
+            _write_detail(u"%s.%s (%s): not counted, HIDE_OVERLAY_WINDOWS permission is not declared" % (
+                r.get('class', '')[1:-1].replace('/', '.'), r.get('method', ''), r.get('api', '')))
+    elif isinstance(result_lab069, dict) and result_lab069.get('verdict') == 'NOT_EVALUATED':
+        reason_069 = result_lab069.get('reason', '')
+        lines_069 = [(u"%s.%s (%s)" % (r.get('class', '')[1:-1].replace('/', '.'), r.get('method', ''), r.get('api', ''))
+                      if r.get('class') else r.get('api', '')) for r in result_lab069.get('review', [])]
+        if reason_069.startswith('app code not visible'):
+            _review_required('AS-lab069', u"the app's own code is not visible (the app may be packed), so overlay protection cannot be checked. Confirm overlay protection on the unpacked app.", [])
+        elif reason_069.startswith('app looks for apps'):
+            _review_required('AS-lab069', u"no overlay protection found, but the code below looks for installed apps that can draw over other apps (SYSTEM_ALERT_WINDOW). Confirm that the app warns the user when such an app is found; otherwise set filterTouchesWhenObscured=\"true\" on sensitive screens.", lines_069)
+        elif reason_069.startswith('commercial protection SDK'):
+            _review_required('AS-lab069', u"no overlay protection found in the app's code, but a commercial protection SDK is included and may protect in native code. Confirm that the SDK's overlay protection is enabled.", lines_069)
+        else:
+            _review_required('AS-lab069', u"%s. Confirm that sensitive screens are protected against overlays in that layer." % reason_069, lines_069)
+    elif not isinstance(result_lab069, dict):
+        _review_required('AS-lab069', u"the analysis service returned no result.", [])
 
     #----------------------------------------------------------------
 

@@ -967,85 +967,58 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
             "count": len(results)
         })
 
-    # Check Certificate Pinning
     @app.route('/androguard/lab035', methods=['GET'])
     def detect_lab_035():
         """
-        LAB_035: Detect certificate pinning implementation in the APK.
+        風險: 沒有憑證綁定, 攻擊者用使用者安裝或被冒發的憑證就能攔截、竄改通訊 (中間人攻擊)。
+        檢測: Manifest 指定的 Network Security Config 有生效的 <pin-set> (有 pin、未過期、未被 overridePins 略過) 或只信任 App 內附的憑證,
+              或 App 自己的程式碼呼叫 OkHttp CertificatePinner.Builder.add / TrustKit / Cronet addPublicKeyPins, 或有 "sha256/..." 格式的 pin 字串,
+              或 native 函式庫 / 字串資源 / assets 設定檔有 pin 字串, 或自訂 TrustManager 有比對憑證並拒絕不符的, 或只用內附憑證建立 TrustManager。
+        結果: 沒有 INTERNET 權限 (不會連線) 或有綁定 -> PASS;
+              自訂 TrustManager 什麼都接受且有被使用、pin-set 被 overridePins 略過、都沒有綁定 -> WARNING;
+              自訂 TrustManager 看不出是否比對、App 自己的 KeyStore、內附憑證檔、Flutter / React Native / Xamarin、看不到 App 程式碼 -> NOT_EVALUATED。
+        限制: 伺服器憑證本身 (有效期、是否註銷、主體名稱與主體別名是否包含連線網域) 不在 APK 裡, 需另行驗證。
         """
-        results = []
-        try:
-            # --- 1.Network Security Config Inspection ---
-            all_files = a.get_files()
-            # serach -> res/xml Documents
-            xml_candidates = [f for f in all_files if f.startswith('res/xml/') and f.endswith('.xml')]
-
-            for xml_file in xml_candidates:
-                try:
-                    file_data = a.get_file(xml_file)
-                    # handle decode error
-                    if not file_data: continue
-
-                    content = file_data.decode('utf-8', errors='ignore')
-
-                    # Seach <pin-set> Key Workds
-                    if '<pin-set' in content:
-                        results.append({
-                            "type": "Network Security Config",
-                            "file": xml_file,
-                            "detection_method": "XML pin-set configuration",
-                            "status": "DETECTED"
-                        })
-                except Exception as e:
-                    # Log error but continue scanning other files
-                    print(f"Error analyzing XML {xml_file}: {e}")
-
-            # --- 2.Code-Based Pinning Inspection (Refined) ---
-            # Search Pinning Library features
-            pinning_indicators = [
-                # High Confidence Indicators
-                ("Lokhttp3/CertificatePinner;", "OkHttp CertificatePinner"),
-                ("Lokhttp3/CertificatePinner$Builder;", "OkHttp CertificatePinner Builder"),
-                ("Lcom/datatheorem/android/trustkit/TrustKit;", "TrustKit Library")
-            ]
-
-            # Run CodeBased Pinning Inspection
-            for target_class, description in pinning_indicators:
-                found_calls = find_method_calls(dx, target_class=target_class, target_method="")
-
-                if found_calls:
-                    # Remove Dupliate logic
-                    unique_classes = set()
-                    for call in found_calls:
-                        if FilteringEngine.is_class_name_not_in_exclusion(call['class']):
-                            unique_classes.add(call['class'])
-
-                    if unique_classes:
-                        results.append({
-                            "type": "Code-based Pinning",
-                            "indicator": target_class,
-                            "detection_method": description,
-                            "found_in_classes": list(unique_classes),
-                            "status": "DETECTED"
-                        })
-
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            return jsonify({
-                "error": f"Failed to detect certificate pinning: {str(e)}",
-                "results": [],
-                "count": 0,
-                "has_finding": False
-            }), 500
-
-        return jsonify({
-            "results": results,
-            "count": len(results),
-            "has_finding": len(results) > 0,
-            "lab_id": "lab_035",
-            "description": "Certificate Pinning Detection"
-        }), 200
+        keep = app_class_filter(a)
+        configs = network_security_pins(a)
+        active = [c for c in configs if c["status"] == "active"]
+        code = strip_instructions(find_app_references(dx, keep, PINNING_APIS))
+        code += [{"class": f["class"], "method": f["method"], "api": "pin string %s" % f["indicator"][:20]}
+                 for f in find_app_const_strings(dx, lambda v: v if PIN_STRING_RE.match(v) else None, keep)]
+        code += native_pin_strings(a) + file_pin_strings(a)
+        tms = custom_trust_managers(dx, keep)
+        ks_pin, ks_review = app_keystore_trust(dx, keep)
+        code += [{"class": t, "method": "", "api": "custom TrustManager compares the certificate"} for t in tms["pin"]]
+        code += [{"class": t, "method": "", "api": "TrustManager uses bundled certificates only"} for t in ks_pin]
+        # 過期或沒有 pin 的 pin-set 系統不會檢查 -> 確定沒有綁定, 只列在 detail
+        inactive = [c for c in configs if c["status"] in ("expired", "empty")]
+        overridden = [c for c in configs if c["status"] == "overridden"]
+        review = {"trust_managers": sorted(set(tms["review"] + ks_review + [
+                      "%s.%s (KeyStore.setCertificateEntry)" % (r["class"][1:-1].replace("/", "."), r["method"])
+                      for r in strip_instructions(find_app_references(dx, keep, ["Ljava/security/KeyStore;->setCertificateEntry("]))]))[:10],
+                  "cert_files": bundled_cert_files(a),
+                  "framework": cross_platform_framework(a)}
+        if "android.permission.INTERNET" not in (a.get_permissions() or []):
+            # 沒有網路權限就不會連線到伺服器, 沒有中間人風險
+            verdict, reason = "PASS", "app does not request the INTERNET permission"
+        elif tms["accept_all"]:
+            # 什麼憑證都接受, 有綁定也會被這個 TrustManager 繞過
+            verdict, reason = "WARNING", "custom TrustManager accepts every certificate"
+        elif active or code:
+            verdict, reason = "PASS", "certificate pinning found"
+        elif overridden:
+            verdict, reason = "WARNING", "pin-set can be bypassed by overridePins"
+        elif review["trust_managers"] or review["cert_files"]:
+            verdict, reason = "NOT_EVALUATED", "custom TrustManager, KeyStore or bundled certificate files may be used to check the server certificate"
+        elif review["framework"]:
+            verdict, reason = "NOT_EVALUATED", "%s app: pinning in the framework layer is not visible" % review["framework"]
+        elif app_code_hidden(a, dx):
+            verdict, reason = "NOT_EVALUATED", "app code not visible (packed?)"
+        else:
+            verdict, reason = "WARNING", "no certificate pinning found"
+        return jsonify({"verdict": verdict, "reason": reason, "has_finding": verdict == "WARNING",
+                        "pin_sets": active, "inactive": inactive, "overridden": overridden, "accept_all": tms["accept_all"],
+                        "code": code[:20], "review": review, "lab_id": "lab_035"}), 200
 
 
     @app.route('/androguard/lab036', methods=['GET'])
@@ -1854,42 +1827,46 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
     @app.route('/androguard/lab_069', methods=['GET'])
     def detect_lab_069():
         """
-        Prevent Overlay Attack 
+        風險: 惡意 App 用透明或偽裝的視窗蓋在畫面上, 誘騙使用者點擊 (Tapjacking / 螢幕覆蓋攻擊)。
+        檢測: App 自己的程式碼或它使用的 layout 有任一防護或警示: layout 設 filterTouchesWhenObscured="true"、
+              View.setFilterTouchesWhenObscured(true 或執行時才知道的值)、Window.setHideOverlayWindows(...)、
+              freeRASP Talsec.blockOverlayWindows(activity, true)、覆寫 onFilterTouchEventForSecurity、
+              檢查 MotionEvent 的 FLAG_WINDOW_IS_OBSCURED / FLAG_WINDOW_IS_PARTIALLY_OBSCURED; layout 套用的 style、Manifest 的 App / Activity theme 有設定也算。
+              隱藏覆蓋視窗 (setHideOverlayWindows / blockOverlayWindows) 要有 HIDE_OVERLAY_WINDOWS 權限才算; 明確傳 false 的不算。
+        結果: 找到 -> PASS; 找出可覆蓋畫面的 App (可能警示, 無法確認)、有商用防護 SDK (覆蓋防護可能在 native 層)、
+              Flutter / React Native / Xamarin、看不到 App 程式碼 -> NOT_EVALUATED; 都沒有 -> WARNING。
+        限制: 不確認防護涵蓋哪些畫面; 函式庫自己的畫面不算。
         """
-        results = []
+        keep = app_class_filter(a)
+        found = overlay_code_protections(dx, keep)
+        found += [{"layout": f, "api": 'filterTouchesWhenObscured="true"'} for f in overlay_layouts(a, dx, keep)]
+        found += [{"layout": t, "api": 'theme sets filterTouchesWhenObscured="true"'} for t in overlay_themes(a)]
+        # 隱藏覆蓋視窗要宣告 HIDE_OVERLAY_WINDOWS 權限才有效果, 沒宣告的不算
+        ignored = []
+        if "android.permission.HIDE_OVERLAY_WINDOWS" not in (a.get_permissions() or []):
+            ignored = [f for f in found if f["api"].startswith(("setHideOverlayWindows", "Talsec"))]
+            found = [f for f in found if f not in ignored]
+        scans = overlay_app_scans(dx, keep)
+        sdks = commercial_rasp_sdks(dx)
+        framework = cross_platform_framework(a)
+        review = []
+        if found:
+            verdict, reason = "PASS", "overlay protection found"
+        elif scans:
+            review = scans
+            verdict, reason = "NOT_EVALUATED", "app looks for apps that can draw over other apps, but whether it warns users cannot be confirmed"
+        elif sdks:
+            review = [{"class": "", "method": "", "api": n} for n in sdks]
+            verdict, reason = "NOT_EVALUATED", "commercial protection SDK found (%s); its overlay protection may run in native code" % ", ".join(sdks)
+        elif framework:
+            verdict, reason = "NOT_EVALUATED", "%s app: protection in the framework layer is not visible" % framework
+        elif app_code_hidden(a, dx):
+            verdict, reason = "NOT_EVALUATED", "app code not visible (packed?)"
+        else:
+            verdict, reason = "WARNING", "no overlay protection found"
+        return jsonify({"verdict": verdict, "reason": reason, "has_finding": verdict == "WARNING",
+                        "protections": found[:20], "review": review[:20], "ignored": ignored[:10], "lab_id": "lab_069"}), 200
 
-        try:
-            # Get the parsed Android Manifest XML
-            manifest_xml = a.get_android_manifest_xml()
-            # Android Namespace (android_ns = android)
-            android_ns = '{http://schemas.android.com/apk/res/android}'
-            
-            for element in manifest_xml.iter():
-                filter_touches = element.get(f'{android_ns}filterTouchesWhenObscured')
-
-                if filter_touches is not None:
-                    element_name = element.get(f'{android_ns}name', element.tag)
-                    results.append({
-                        "element_tag": element.tag,
-                        "element_name": element_name,
-                        "filterTouchesWhenObscured": filter_touches,
-                        "is_protected": filter_touches.lower() == "true"
-                    })
-
-        except Exception as e:
-            return jsonify({
-                "error": f"Failed to parse manifest: {str(e)}",
-                "results": []
-            }), 500
-        
-        return jsonify({
-            "results": results,
-            "count": len(results),
-            "has_finding": any(r.get("is_protected", False) for r in results),
-            "lab_id": "lab_069",
-            "description": "Overlay Attack (Tapjacking) prevention detection"
-        }), 200
-    
 
     # Base on 4.1.2.1.2 行動應用程式應提供使用者拒絕蒐集敏感性資料之權利
 
@@ -4231,24 +4208,34 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
     def detect_lab_083():
         """
         風險: App 沒偵測 USB / 無線偵錯, 攻擊者或木馬可透過 ADB 操控裝置與 App。
-        檢測: App 自己的程式碼讀取 adb_enabled / adb_wifi_enabled /
-              development_settings_enabled 或 adb 服務屬性, 或 App 自己有呼叫已知 RASP SDK -> 視為有做 (只打包沒呼叫不算)。
-              Play Integrity 不判斷偵錯狀態, 不算。
-        結果: 都沒有 -> WARNING (缺少防護)。
-        限制: 字串加密、寫在 .so、動態組字串的偵測邏輯看不到。
+        檢測: App 自己的程式碼讀取 adb_enabled / adb_wifi_enabled (Settings.Global.ADB_ENABLED /
+              ADB_WIFI_ENABLED) 或 adb 服務屬性 (init.svc.adbd 等), 或 App 自己有呼叫已知 RASP SDK
+              -> 視為有做 (只打包沒呼叫不算)。Play Integrity 不判斷偵錯狀態, 不算。
+              development_settings_enabled 只是「開發人員選項」總開關, 不等於 USB 偵錯, 單獨出現不算有偵測,
+              只列為 INFO 供人工確認 (常見於掃描其他 App 是否經 ADB 側載, 非自我保護)。
+        結果: 有真正的 adb 來源或 RASP SDK -> PASS; 都沒有 -> WARNING (缺少防護)。
+        限制: 字串加密、寫在 .so、動態組字串的偵測邏輯看不到; 讀到 adb 狀態後是否提醒 / 中止需人工確認。
         """
-        # Settings.Global 常數編譯後會變成字串
-        SETTINGS_KEYS = {"adb_enabled", "adb_wifi_enabled", "development_settings_enabled"}
+        # 真正代表 ADB / USB 偵錯狀態的 Settings.Global 鍵 (編譯後變成字串)
+        ADB_SETTINGS_KEYS = {"adb_enabled", "adb_wifi_enabled"}
         # 直接查 adb 服務狀態的系統屬性
         ADB_PROPS = {"init.svc.adbd", "service.adb.tcp.port"}
+        # 只代表「開發人員選項」總開關, 不等於 USB 偵錯; 單獨出現只列 INFO, 不算有偵測
+        DEV_OPTION_KEYS = {"development_settings_enabled"}
 
-        def match(s):
+        def match_adb(s):
             s = (s or "").strip()
-            return s if s in SETTINGS_KEYS or s in ADB_PROPS else None
+            return s if s in ADB_SETTINGS_KEYS or s in ADB_PROPS else None
+
+        def match_devopt(s):
+            s = (s or "").strip()
+            return s if s in DEV_OPTION_KEYS else None
 
         keep = app_class_filter(a)
-        code_evidence = find_app_const_strings(dx, match, keep)
+        code_evidence = find_app_const_strings(dx, match_adb, keep)
         api_evidence = find_app_sdk_calls(dx, keep, RASP_SDK_PREFIXES)
+        # development_settings_enabled: 只供人工確認, 不計入是否有偵測
+        info_evidence = find_app_const_strings(dx, match_devopt, keep)
 
         implemented = bool(code_evidence or api_evidence)
         return jsonify({
@@ -4257,6 +4244,7 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
             "implemented":   implemented,
             "code_evidence": code_evidence,
             "api_evidence":  api_evidence,
+            "info_evidence": info_evidence,     # development_settings_enabled 等, 只列 INFO
             "scanned_app_classes": count_app_classes(dx, keep),
             "count":         len(code_evidence) + len(api_evidence),
             "lab_id":        "lab_083",
@@ -4719,7 +4707,7 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
 
     def find_method_calls(dx, target_class=None, target_method=None):
         """找出呼叫 target_class / target_method 的指令位置 (含函式庫, 不排除), 回傳每個呼叫的 method 與指令索引
-        使用: lab031, lab035, lab038"""
+        使用: lab031, lab038"""
         found_calls = []
         
         for class_name, cls_value in dx.classes.items():
@@ -4763,7 +4751,7 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
 
     def app_class_filter(a):
         """回傳 keep(class 名) 判斷函式: 是否為 App 自己的程式碼 (App 套件優先, 再排除 FilteringEngine 與 EXTRA_LIB_PREFIXES)
-        使用: lab_026, lab_027, lab_039, lab_040, lab_041, lab_056, lab_064, lab_082, lab_083, lab_085, lab_086, lab_087; 透過 missing_app_components 也給 lab_042 用"""
+        使用: lab_026, lab_027, lab_035, lab_039, lab_040, lab_041, lab_056, lab_064, lab_069, lab_082, lab_083, lab_085, lab_086, lab_087; 透過 missing_app_components 也給 lab_042 用"""
         pkg = (a.get_package() or "").replace(".", "/")
         own = ("L" + pkg + "/") if pkg else None
 
@@ -4786,7 +4774,7 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
 
     def find_app_const_strings(dx, match, keep):
         """掃 App 自己程式碼的 const-string, match(字串) 回傳命中的特徵或 None; 適合證據是字串的檢測 (su 路徑、套件名)
-        使用: lab_041, lab_056, lab_082, lab_083, lab_085"""
+        使用: lab_035, lab_041, lab_056, lab_082, lab_083, lab_085"""
         found, seen = [], set()
         for class_name, cls_value in dx.classes.items():
             if not keep(class_name):
@@ -4814,7 +4802,7 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
 
     def find_app_references(dx, keep, targets):
         """掃 App 自己程式碼的指令, 找引用到 targets 的 API 呼叫 / 欄位存取 (substring 比對); 適合證據是 API 的檢測
-        使用: lab_026, lab_027, lab_041, lab_064, lab_085"""
+        使用: lab_026, lab_027, lab_035, lab_041, lab_064, lab_069, lab_085"""
         found = []
         for class_name, cls_value in dx.classes.items():
             if not keep(class_name):
@@ -4840,7 +4828,7 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
 
     def strip_instructions(refs):
         """拿掉 find_app_references 結果中的 instructions (無法轉 JSON), 只留 class / method / api
-        使用: lab_026, lab_027, lab_041, lab_064, lab_085"""
+        使用: lab_026, lab_027, lab_035, lab_041, lab_064, lab_085"""
         return [{"class": r["class"], "method": r["method"], "api": r["api"]} for r in refs]
 
     def find_class_prefixes(dx, prefixes):
@@ -7217,6 +7205,506 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
                 add(clues, {"type": "login-named activity", "where": act})
         return mechanisms[:20], clues[:20]
 
+    # ---- 憑證綁定與覆蓋攻擊 ----
+
+    # 程式碼設定憑證綁定的 API; 使用: lab_035
+    PINNING_APIS = [
+        "Lokhttp3/CertificatePinner$Builder;->add(",
+        "Lcom/squareup/okhttp/CertificatePinner$Builder;->add(",
+        "Lcom/datatheorem/android/trustkit/TrustKit;->initializeWithNetworkSecurityConfiguration(",
+        "CronetEngine$Builder;->addPublicKeyPins(",   # Cronet (Chromium 網路函式庫)
+    ]
+    # libcurl 格式的 pin 字串 (sha256//base64), 寫在 native 函式庫 (.so) 裡; 使用: lab_035
+    NATIVE_PIN_RE = re.compile(rb"sha256//[A-Za-z0-9+/]{43}=")
+    # OkHttp 格式的 pin 字串 (混淆後 class 名稱看不出來時用); 使用: lab_035
+    PIN_STRING_RE = re.compile(r"^sha(1|256)/[A-Za-z0-9+/]{27,43}=*$")
+
+    def load_axml(a, path):
+        """解碼 APK 裡的二進位 XML, 回傳 lxml 物件 (失敗回傳 None)
+        使用: lab_035, lab_069"""
+        try:
+            from androguard.core.axml import AXMLPrinter  # androguard 4.x
+        except ImportError:
+            from androguard.core.bytecodes.axml import AXMLPrinter  # androguard 3.x
+        try:
+            data = a.get_file(path)
+            return AXMLPrinter(data).get_xml_obj() if data else None
+        except Exception:
+            return None
+
+    def resource_files(a, res_id):
+        """資源 ID 對應的檔案 (各種裝置設定的版本); 混淆後的檔名 (res/8G.xml) 也找得到
+        使用: lab_035, lab_069"""
+        try:
+            return {v for _, v in a.get_android_resources().get_resolved_res_configs(res_id)
+                    if isinstance(v, str) and v.startswith("res/")}
+        except Exception:
+            return set()
+
+    def resource_name(a, res_id):
+        """資源 ID 的名稱, 如 layout/activity_login (混淆後的檔名看不出是哪個畫面); 失敗回傳 None
+        使用: lab_035, lab_069"""
+        try:
+            name = a.get_android_resources().get_resource_xml_name(res_id) or ""
+        except Exception:
+            return None
+        return name.split(":", 1)[-1] or None
+
+    def network_security_pins(a):
+        """讀 Manifest 指定的 Network Security Config, 列出 pin-set 與只信任 App 內附憑證的設定 (type: pin-set / bundled certificate)
+        status: active / expired (過期後不檢查) / overridden (trust-anchors 設 overridePins, 該憑證來源可略過綁定) / empty
+        使用: lab_035"""
+        ref = a.get_attribute_value("application", "networkSecurityConfig") or ""
+        try:
+            res_id = int(ref[1:], 16) if ref.startswith("@") else None
+        except ValueError:
+            res_id = None
+        files = resource_files(a, res_id) if res_id else set()
+        name = (resource_name(a, res_id) if res_id else None)
+        today = time.strftime("%Y-%m-%d")
+        result = []
+        for path in sorted(files):
+            root = load_axml(a, path)
+            if root is None:
+                continue
+            base = root.find("base-config")
+            base_anchors = base.find("trust-anchors") if base is not None else None
+            # 只信任 App 內附的憑證 (src="@raw/..." 這類資源, 沒有 system / user) -> 連線時只接受這張憑證, 符合憑證綁定定義
+            for cfg in [base] + list(root.iter("domain-config")):
+                anchors = cfg.find("trust-anchors") if cfg is not None else None
+                sources = [c.get("src") or "" for c in (anchors.findall("certificates") if anchors is not None else [])]
+                if sources and all(src.startswith("@") for src in sources):
+                    result.append({"file": name or path, "type": "bundled certificate",
+                                   "domains": ([d.text.strip() for d in cfg.findall("domain") if d.text][:10]
+                                               if cfg.tag == "domain-config" else ["all"]),
+                                   "pins": len(sources), "expiration": "", "override": [], "status": "active"})
+            for dc in root.iter("domain-config"):
+                pin_set = dc.find("pin-set")
+                if pin_set is None:
+                    continue
+                anchors = dc.find("trust-anchors")
+                anchors = anchors if anchors is not None else base_anchors
+                overridden = [c.get("src") or "" for c in (anchors.findall("certificates") if anchors is not None else [])
+                              if (c.get("overridePins") or "").lower() == "true"]
+                expiration = pin_set.get("expiration") or ""
+                pins = len(pin_set.findall("pin"))
+                status = ("empty" if not pins else "expired" if expiration and expiration < today
+                          else "overridden" if overridden else "active")
+                result.append({"file": name or path, "type": "pin-set", "domains": [d.text.strip() for d in dc.findall("domain") if d.text][:10],
+                               "pins": pins, "expiration": expiration, "override": overridden, "status": status})
+        return result
+
+    def native_pin_strings(a):
+        """native 函式庫 (.so) 裡 libcurl 格式的 pin 字串, 每個檔案列一筆; 回傳格式同 strip_instructions
+        使用: lab_035"""
+        found = []
+        for path in a.get_files():
+            if not (path.startswith("lib/") and path.endswith(".so")):
+                continue
+            try:
+                m = NATIVE_PIN_RE.search(a.get_file(path) or b"")
+            except Exception:
+                continue
+            if m:
+                found.append({"class": path, "method": "", "api": "native pin string %s" % m.group(0)[:20].decode()})
+        return found[:10]
+
+    # 憑證或 KeyStore 檔的副檔名; 使用: lab_035
+    CERT_FILE_EXTS = (".cer", ".crt", ".pem", ".der", ".bks", ".jks", ".keystore")
+
+    def nsc_certificate_files(a):
+        """Network Security Config 的 <certificates src="@raw/..."> 對應的檔案 (已由 network_security_pins 判斷)
+        使用: lab_035 (透過 bundled_cert_files)"""
+        ref = a.get_attribute_value("application", "networkSecurityConfig") or ""
+        files = set()
+        try:
+            res_id = int(ref[1:], 16) if ref.startswith("@") else None
+        except ValueError:
+            return files
+        for path in (resource_files(a, res_id) if res_id else set()):
+            root = load_axml(a, path)
+            for c in (root.iter("certificates") if root is not None else []):
+                src = c.get("src") or ""
+                if re.match(r"^@7[fF][0-9a-fA-F]{6}$", src):
+                    files |= resource_files(a, int(src[1:], 16))
+        return files
+
+    def bundled_cert_files(a):
+        """App 內附的憑證檔 (assets/、res/ 下的 .cer / .pem / .bks 等, 或內容是 PEM 憑證), Network Security Config 用到的除外; 可能用來比對伺服器憑證
+        超過 5 張憑證的是 CA 清單 (如 cacert.pem), 不算
+        使用: lab_035"""
+        skip = nsc_certificate_files(a)
+        media = (".xml", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".arsc", ".ttf", ".otf", ".mp3", ".ogg", ".wav", ".mp4",
+                 ".js", ".html", ".css", ".json", ".dex", ".so", ".svg", ".lottie")
+        found = []
+        for path in a.get_files():
+            low = path.lower()
+            if path in skip or not path.startswith(("assets/", "res/")) or low.endswith(media):
+                continue
+            if low.endswith((".bks", ".jks", ".keystore")):
+                found.append(path)
+                continue
+            try:
+                head = (a.get_file(path) or b"")[:200000]
+            except Exception:
+                continue
+            pem = head.count(b"-----BEGIN CERTIFICATE-----")
+            der = low.endswith((".cer", ".crt", ".der")) and head[:2] == b"\x30\x82"
+            if 0 < pem <= 5 or der:
+                found.append(path)
+        return found[:10]
+
+    def app_keystore_trust(dx, keep):
+        """App 自己的程式碼把內附的憑證 (raw 資源、assets、CertificateFactory 產生的憑證) 放進 KeyStore 來建立 TrustManager
+        同一個 method 要同時有 TrustManagerFactory.init(非 null 的 KeyStore) 和讀取內附憑證; 只讀設定檔指定的 KeyStore (如 logback) 不算
+        回傳 (只信任內附憑證 = 綁定, 另外也載入系統憑證 AndroidCAStore = 無法確認)
+        使用: lab_035"""
+        loads = ("->openRawResource(", "Landroid/content/res/AssetManager;->open(", "Ljava/security/cert/CertificateFactory;->generateCertificate")
+        pin, review = [], []
+        for r in find_app_references(dx, keep, ["Ljavax/net/ssl/TrustManagerFactory;->init(Ljava/security/KeyStore;)V"]):
+            if call_arg_const(r, 1) == 0:   # init(null) 是用系統預設的憑證, 不算
+                continue
+            outs = []
+            for ins in r["instructions"]:
+                try:
+                    outs.append(ins.get_output())
+                except Exception:
+                    continue
+            if any(k in o for o in outs for k in loads):
+                name = "%s.%s (TrustManagerFactory.init with bundled certificates)" % (r["class"][1:-1].replace("/", "."), r["method"])
+                (review if any("AndroidCAStore" in o for o in outs) else pin).append(name)
+        return sorted(set(pin))[:10], sorted(set(review))[:10]
+
+    def file_pin_strings(a):
+        """字串資源 (strings.xml) 與 assets 設定檔 (.json / .xml / .properties 等) 裡的 pin 字串 (sha256/base64); 回傳格式同 native_pin_strings
+        使用: lab_035"""
+        found = []
+        try:
+            res = a.get_android_resources()
+            res._analyse()
+            for pkg in res.get_packages_names():
+                for locale, items in res.values.get(pkg, {}).items():
+                    for v in (items.get("string") or []):
+                        if len(v) > 1 and isinstance(v[1], str) and PIN_STRING_RE.match(v[1].strip()):
+                            found.append({"class": "res/values/strings.xml (%s)" % v[0], "method": "",
+                                          "api": "pin string %s" % v[1].strip()[:20]})
+        except Exception:
+            pass
+        text_re = re.compile(rb"sha(?:1|256)/[A-Za-z0-9+/]{27,43}=")
+        for path in a.get_files():
+            if not (path.startswith("assets/") and path.lower().endswith((".json", ".xml", ".properties", ".txt", ".conf", ".cfg", ".yaml", ".yml"))):
+                continue
+            try:
+                m = text_re.search((a.get_file(path) or b"")[:500000])
+            except Exception:
+                continue
+            if m:
+                found.append({"class": path, "method": "", "api": "pin string %s" % m.group(0)[:20].decode()})
+        return found[:10]
+
+    # 自訂 TrustManager 讀取憑證內容 / 比對的 API; 使用: lab_035 (透過 custom_trust_managers)
+    CERT_READ_APIS = ("->getPublicKey(", "->getEncoded(", "->getSubjectX500Principal(", "->getIssuerX500Principal(",
+                      "->getSubjectDN(", "->getIssuerDN(", "->getSerialNumber(", "->getSignature(", "->getTBSCertificate(",
+                      "->getSubjectAlternativeNames(")
+    CERT_COMPARE_APIS = ("Ljava/security/MessageDigest;", "->equals(", "->equalsIgnoreCase(", "->contains(", "->isEqual(",
+                         "->compareTo(", "->containsKey(", "->indexOf(")
+
+    def custom_trust_managers(dx, keep):
+        """App 自己實作的 checkServerTrusted, 回傳 {"pin": 確定有比對, "accept_all": 什麼都接受且有被使用, "review": 無法確認}
+        比對寫法不固定, 只看共通特徵 (含它呼叫的 App method, 往下兩層):
+          pin: 讀憑證內容 (CERT_READ_APIS) + 比對 (CERT_COMPARE_APIS) + 建立 CertificateException / SSLException (不符就拒絕)
+          accept_all: 所有 checkServerTrusted 都是空的 (只有 return), 且 App 程式碼有 new 這個 class
+          review: 其他非空的寫法 (特徵不完整或認不出來); 只轉交給另一個 TrustManager.checkServerTrusted 的不算
+        使用: lab_035"""
+        result = {"pin": [], "accept_all": [], "review": []}
+
+        def outputs(ma, depth, seen):
+            if ma in seen or depth > 2 or not ma.get_method():
+                return []
+            seen.add(ma)
+            try:
+                outs = ["%s %s" % (ins.get_name(), ins.get_output()) for ins in ma.get_method().get_instructions()]
+            except Exception:
+                return []
+            try:
+                for _, callee, _ in ma.get_xref_to():
+                    if keep(callee.class_name) and not callee.is_external():
+                        outs += outputs(callee, depth + 1, seen)
+            except Exception:
+                pass
+            return outs
+
+        for class_name, ca in dx.classes.items():
+            if not keep(class_name) or ca.is_external():
+                continue
+            methods = [ma for ma in ca.get_methods() if ma.name == "checkServerTrusted" and ma.get_method()]
+            if not methods:
+                continue
+            name = "%s.checkServerTrusted" % class_name[1:-1].replace("/", ".")
+            try:
+                empty = all(all(ins.get_name() in ("return-void", "nop") for ins in ma.get_method().get_instructions())
+                            for ma in methods)
+            except Exception:
+                empty = False
+            if empty:
+                try:
+                    used = any(keep(m.class_name) and m.class_name != class_name for _, m in ca.get_xref_new_instance())
+                except Exception:
+                    used = False
+                if used:
+                    result["accept_all"].append(name)
+                continue
+            outs = []
+            for ma in methods:
+                outs += outputs(ma, 0, set())
+            reads = any(k in o for o in outs for k in CERT_READ_APIS)
+            compares = any(k in o for o in outs for k in CERT_COMPARE_APIS)
+            rejects = any(o.startswith("new-instance") and ("Ljava/security/cert/Certificate" in o or "Ljavax/net/ssl/SSL" in o)
+                          and "Exception;" in o for o in outs)
+            invokes = [o for o in outs if o.startswith("invoke")]
+            delegate_only = invokes and all("->checkServerTrusted(" in o for o in invokes)
+            if reads and compares and rejects:
+                result["pin"].append(name)
+            elif not delegate_only:
+                # 特徵不完整或寫法認不出來 -> 可能有比對, 不能當成沒有綁定
+                result["review"].append(name)
+        return {k: v[:10] for k, v in result.items()}
+
+    def cross_platform_framework(a):
+        """跨平台框架 (畫面與網路設定寫在框架層, dex 看不到); 回傳名稱或 None
+        使用: lab_035, lab_069"""
+        files = a.get_files()
+        if any(f.endswith("/libflutter.so") for f in files):
+            return "Flutter"
+        if any(f.endswith("index.android.bundle") or f.endswith("/libhermes.so") for f in files):
+            return "React Native"
+        if any(f.endswith("/libmonodroid.so") or f.startswith("assemblies/") for f in files):
+            return "Xamarin / .NET MAUI"
+        return None
+
+    def call_arg_const(ref, k, window=20):
+        """invoke 第 k 個參數暫存器最近一次被設成的常數 (k=0 是物件本身); 不是常數回傳 None
+        使用: lab_035, lab_069"""
+        ins_list, idx = ref["instructions"], ref["index"]
+        regs = re.findall(r"v\d+", ref["instructions"][idx].get_output().split("L", 1)[0])
+        if len(regs) <= k:
+            return None
+        reg = regs[k]
+        for ins in reversed(ins_list[max(0, idx - window):idx]):
+            out = ins.get_output()
+            if not (out == reg or out.startswith(reg + ",")):
+                continue
+            name = ins.get_name()
+            if name.startswith(("invoke", "if-", "iput", "sput", "aput", "return", "check-cast")):
+                continue
+            if name.startswith("const") and "string" not in name and "class" not in name:
+                try:
+                    return int(out.split(",")[-1].strip(), 0)
+                except ValueError:
+                    return None
+            return None
+        return None
+
+    # MotionEvent.getFlags 的「視窗被遮住」位元: FLAG_WINDOW_IS_OBSCURED (1), FLAG_WINDOW_IS_PARTIALLY_OBSCURED (2)
+    OBSCURED_FLAG_BITS = 0x3
+
+    def overlay_code_protections(dx, keep):
+        """App 自己程式碼的覆蓋攻擊防護 (值執行時才知道的也算有做; 明確傳 false 的不算)
+        使用: lab_069"""
+        refs = find_app_references(dx, keep, ["Landroid/view/View;->setFilterTouchesWhenObscured(",
+                                               ";->setFilterTouchesWhenObscured(Z)V",
+                                               "Landroid/view/Window;->setHideOverlayWindows(",
+                                               "Talsec;->blockOverlayWindows(",   # freeRASP: 要呼叫才會隱藏覆蓋視窗
+                                               "Landroid/view/MotionEvent;->getFlags("])
+        found, seen = [], set()
+
+        def add(target, r, api):
+            key = (r["class"], r["method"], api)
+            if key not in seen:
+                seen.add(key)
+                target.append({"class": r["class"], "method": r["method"], "api": api})
+
+        for r in refs:
+            if r["api"].endswith("getFlags("):
+                # getFlags() 的結果和 1 / 2 做 AND -> 有檢查畫面是否被遮住
+                for ins in r["instructions"][r["index"] + 1:r["index"] + 8]:
+                    if ins.get_name().startswith("and-int/lit"):
+                        try:
+                            value = int(ins.get_output().split(",")[-1].strip(), 0)
+                        except ValueError:
+                            continue
+                        if value & OBSCURED_FLAG_BITS and not value & ~OBSCURED_FLAG_BITS:
+                            add(found, r, "MotionEvent.getFlags & FLAG_WINDOW_IS_OBSCURED")
+                        break
+                continue
+            api = ("setHideOverlayWindows" if "setHideOverlayWindows" in r["api"]
+                   else "Talsec.blockOverlayWindows" if "blockOverlayWindows" in r["api"] else "setFilterTouchesWhenObscured")
+            value = call_arg_const(r, 1)
+            if value == 1:
+                add(found, r, api + "(true)")
+            elif value is None:
+                add(found, r, api + "(runtime value)")
+        for class_name, ca in dx.classes.items():
+            if keep(class_name) and not ca.is_external():
+                for ma in ca.get_methods():
+                    if ma.name == "onFilterTouchEventForSecurity":
+                        # App 自己處理觸控過濾 -> 視為有做防護
+                        add(found, {"class": class_name, "method": ma.name}, "override onFilterTouchEventForSecurity")
+        return found
+
+    # android:filterTouchesWhenObscured 的屬性 ID (android.R.attr); 使用: lab_069
+    FILTER_TOUCHES_ATTR = 0x010103C4
+
+    def overlay_styles(a):
+        """resources.arsc 裡設定 filterTouchesWhenObscured=true 的 style (含繼承它、沒有改回 false 的子 style), 回傳資源 ID 集合
+        使用: lab_069 (透過 overlay_layouts)"""
+        try:
+            res = a.get_android_resources()
+            res._analyse()
+            values = res.resource_values
+        except Exception:
+            return set()
+        own, parent = {}, {}
+        for rid, cfgs in values.items():
+            for entry in cfgs.values():
+                try:
+                    if not entry.is_complex():
+                        continue
+                    parent[rid] = entry.item.id_parent
+                    for key, value in entry.item.items:
+                        if key == FILTER_TOUCHES_ATTR:
+                            own[rid] = bool(value.data)
+                except Exception:
+                    continue
+        result = set()
+        for rid in parent:
+            cur, seen = rid, set()
+            while cur and cur not in seen:   # 往上找最近一個有設定的 style
+                seen.add(cur)
+                if cur in own:
+                    if own[cur]:
+                        result.add(rid)
+                    break
+                cur = parent.get(cur)
+        return result
+
+    def overlay_themes(a):
+        """Manifest 的 application / activity theme 有 filterTouchesWhenObscured=true (主題的值會套到沒有自行設定的 View); 回傳 theme 名稱清單
+        使用: lab_069"""
+        styles = overlay_styles(a)
+        if not styles:
+            return []
+        try:
+            root = a.get_android_manifest_xml()
+        except Exception:
+            return []
+        ns = "{http://schemas.android.com/apk/res/android}"
+        found = []
+        for el in root.iter():
+            if el.tag not in ("application", "activity", "activity-alias"):
+                continue
+            theme = el.get(ns + "theme") or ""
+            if re.match(r"^@7[fF][0-9a-fA-F]{6}$", theme) and int(theme[1:], 16) in styles:
+                name = resource_name(a, int(theme[1:], 16)) or theme
+                found.append("%s (%s)" % (name, el.get(ns + "name") or el.tag))
+        return sorted(set(found))[:20]
+
+    # 商用 App 防護 SDK (覆蓋防護多半寫在 native 層或混淆, 程式碼看不到呼叫); freeRASP 看得到呼叫, 不在這裡
+    # 使用: lab_069 (透過 commercial_rasp_sdks)
+    COMMERCIAL_RASP_PREFIXES = [
+        ("Lno/promon/",            "Promon SHIELD"),
+        ("Lcom/zimperium/",        "Zimperium"),
+        ("Lcom/inka/appsealing/",  "AppSealing"),
+        ("Lcom/lockincomp/",       "LIAPP"),
+        ("Lcom/appdome/",          "Appdome"),
+        ("Lcom/arxan/",            "Digital.ai (Arxan)"),
+        ("Lcom/verimatrix/",       "Verimatrix"),
+        ("Lcom/guardsquare/dexguard/", "DexGuard"),
+    ]
+
+    def commercial_rasp_sdks(dx):
+        """APK 裡有的商用防護 SDK 名稱 (看 class 前綴)
+        使用: lab_069"""
+        names = []
+        for class_name, ca in dx.classes.items():
+            if ca.is_external():
+                continue
+            for prefix, name in COMMERCIAL_RASP_PREFIXES:
+                if class_name.startswith(prefix) and name not in names:
+                    names.append(name)
+        return names
+
+    def overlay_app_scans(dx, keep):
+        """App 自己的程式碼找出「可覆蓋其他 App 畫面」的 App (同一個 method 有 SYSTEM_ALERT_WINDOW 字串和取得已安裝 App 的 API), 可能用來警示使用者
+        使用: lab_069"""
+        found = []
+        for class_name, ca in dx.classes.items():
+            if not keep(class_name) or ca.is_external():
+                continue
+            for ma in ca.get_methods():
+                if not ma.get_method():
+                    continue
+                try:
+                    outs = [ins.get_output() for ins in ma.get_method().get_instructions()]
+                except Exception:
+                    continue
+                if (any("SYSTEM_ALERT_WINDOW" in o for o in outs)
+                        and any(k in o for o in outs for k in ("->getInstalledPackages(", "->getInstalledApplications(",
+                                                               "->getPackagesHoldingPermissions("))):
+                    found.append({"class": class_name, "method": ma.name, "api": "looks for apps that can draw over other apps"})
+        return found[:10]
+
+    def overlay_layouts(a, dx, keep):
+        """App 自己程式碼用到的 layout (含 <include> 進來的) 有 filterTouchesWhenObscured="true" (直接設定或套用的 style 有設定); 函式庫自己的 layout 不算
+        回傳資源名稱清單 (如 layout/activity_login)
+        使用: lab_069"""
+        attr = "{http://schemas.android.com/apk/res/android}filterTouchesWhenObscured"
+        styles = overlay_styles(a)
+        protected, refs_of = set(), {}
+        for path in a.get_files():
+            if not (path.startswith("res/") and path.endswith(".xml")):
+                continue
+            root = load_axml(a, path)
+            if root is None:
+                continue
+            values = [v for el in root.iter() for v in el.attrib.values()]
+            if any((el.get(attr) or "").lower() == "true" for el in root.iter()) or any(
+                    re.match(r"^@7[fF][0-9a-fA-F]{6}$", el.get("style") or "") and int(el.get("style")[1:], 16) in styles
+                    for el in root.iter()):
+                protected.add(path)
+            refs_of[path] = {int(v[1:], 16) for v in values if re.match(r"^@7[fF][0-9a-fA-F]{6}$", v)}
+        if not protected:
+            return []
+        ids = set()
+        for class_name, ca in dx.classes.items():
+            if not keep(class_name) or ca.is_external():
+                continue
+            for ma in ca.get_methods():
+                if not ma.get_method():
+                    continue
+                try:
+                    for ins in ma.get_method().get_instructions():
+                        if ins.get_name().startswith("const") and "string" not in ins.get_name():
+                            try:
+                                v = int(ins.get_output().split(",")[-1].strip(), 0) & 0xFFFFFFFF
+                            except ValueError:
+                                continue
+                            if v >> 24 == 0x7F:
+                                ids.add(v)
+                except Exception:
+                    continue
+        used, queue, done = {}, list(ids), set()
+        while queue and len(done) < 5000:
+            rid = queue.pop()
+            if rid in done:
+                continue
+            done.add(rid)
+            for path in resource_files(a, rid):
+                if path in refs_of and path not in used:
+                    used[path] = resource_name(a, rid) or path
+                    queue.extend(refs_of[path])
+        return sorted({used[p] for p in protected if p in used})[:20]
+
     # ---- 加殼判斷 ----
 
     def missing_app_components(a, dx):
@@ -7239,7 +7727,7 @@ def run_androguard_server(port: int, initial_apk_path: str = None):
 
     def app_code_hidden(a, dx):
         """App 自己的套件幾乎沒有 class, 也沒有被搬到短套件 -> 看不到 App 程式碼 (多半是加殼); 門檻同 lab_084
-        使用: lab_027, lab_056"""
+        使用: lab_027, lab_035, lab_056, lab_069"""
         prefixes = app_own_prefixes(a)
         classes = [name for name, ca in dx.classes.items() if not ca.is_external()]   # 外部引用不是 APK 裡看得到的程式碼
         own = sum(1 for c in classes if c.startswith(prefixes)) if prefixes else 0
