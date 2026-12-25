@@ -117,6 +117,129 @@ export interface ArtifactVaultPort {
   ): Promise<{ purgedKeys: string[] }>;
 }
 
+async function validateMobilePackageArchive(
+  filePath: string,
+  expectedKind: "apk" | "ipa"
+): Promise<void> {
+  const MAX_CD_BYTES = 32 * 1024 * 1024; // 32 MB safety cap for Central Directory
+  const fd = await fs.promises.open(filePath, "r");
+  try {
+    const { size } = await fd.stat();
+    if (size < 22) {
+      throw new InvalidBinaryError();
+    }
+
+    // 1. Validate ZIP local file header magic bytes (PK\x03\x04)
+    const header = Buffer.alloc(4);
+    await fd.read(header, 0, 4, 0);
+    if (
+      header[0] !== 0x50 ||
+      header[1] !== 0x4b ||
+      header[2] !== 0x03 ||
+      header[3] !== 0x04
+    ) {
+      throw new InvalidBinaryError();
+    }
+
+    // 2. Locate End of Central Directory (EOCD) within the last 65,557 bytes
+    const tailLen = Math.min(size, 65557);
+    const tailOffset = size - tailLen;
+    const tail = Buffer.alloc(tailLen);
+    await fd.read(tail, 0, tailLen, tailOffset);
+
+    let eocdPos = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50) {
+        const commentLen = tail.readUInt16LE(i + 20);
+        if (i + 22 + commentLen === tailLen) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos === -1) {
+      throw new InvalidBinaryError(
+        "Invalid file format: archive is missing a valid ZIP End of Central Directory."
+      );
+    }
+
+    let cdSize = tail.readUInt32LE(eocdPos + 12);
+    let cdOffset = tail.readUInt32LE(eocdPos + 16);
+
+    // Handle ZIP64 EOCD if standard fields are sentinel 0xffffffff
+    if (cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      const locatorPos = eocdPos - 20;
+      if (locatorPos < 0 || tail.readUInt32LE(locatorPos) !== 0x07064b50) {
+        throw new InvalidBinaryError("Invalid file format: malformed ZIP64 locator.");
+      }
+      const zip64EocdOffset = Number(tail.readBigUInt64LE(locatorPos + 8));
+      if (zip64EocdOffset < 0 || zip64EocdOffset + 56 > size) {
+        throw new InvalidBinaryError("Invalid file format: out-of-range ZIP64 EOCD.");
+      }
+      const z64 = Buffer.alloc(56);
+      await fd.read(z64, 0, 56, zip64EocdOffset);
+      if (z64.readUInt32LE(0) !== 0x06064b50) {
+        throw new InvalidBinaryError("Invalid file format: invalid ZIP64 EOCD signature.");
+      }
+      cdSize = Number(z64.readBigUInt64LE(40));
+      cdOffset = Number(z64.readBigUInt64LE(48));
+    }
+
+    if (cdSize <= 0 || cdSize > MAX_CD_BYTES || cdOffset < 0 || cdOffset + cdSize > size) {
+      throw new InvalidBinaryError(
+        "Invalid file format: corrupt or out-of-bounds ZIP Central Directory."
+      );
+    }
+
+    // 3. Parse Central Directory entries to verify required mobile package markers
+    const cdBuf = Buffer.alloc(cdSize);
+    await fd.read(cdBuf, 0, cdSize, cdOffset);
+
+    let pos = 0;
+    let foundRequiredMarker = false;
+    while (pos + 46 <= cdBuf.length) {
+      if (cdBuf.readUInt32LE(pos) !== 0x02014b50) {
+        throw new InvalidBinaryError(
+          "Invalid file format: corrupt ZIP Central Directory entry."
+        );
+      }
+      const nameLen = cdBuf.readUInt16LE(pos + 28);
+      const extraLen = cdBuf.readUInt16LE(pos + 30);
+      const commentLen = cdBuf.readUInt16LE(pos + 32);
+      const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+      if (nextPos > cdBuf.length) {
+        throw new InvalidBinaryError(
+          "Invalid file format: truncated ZIP Central Directory entry."
+        );
+      }
+      const entryName = cdBuf.toString("utf8", pos + 46, pos + 46 + nameLen);
+      if (expectedKind === "apk" && entryName === "AndroidManifest.xml") {
+        foundRequiredMarker = true;
+        break;
+      }
+      if (
+        expectedKind === "ipa" &&
+        entryName.startsWith("Payload/") &&
+        entryName.includes(".app/")
+      ) {
+        foundRequiredMarker = true;
+        break;
+      }
+      pos = nextPos;
+    }
+
+    if (!foundRequiredMarker) {
+      throw new InvalidBinaryError(
+        expectedKind === "apk"
+          ? "Invalid file format: APK archive must contain AndroidManifest.xml."
+          : "Invalid file format: IPA archive must contain a Payload/*.app/ bundle."
+      );
+    }
+  } finally {
+    await fd.close();
+  }
+}
+
 class ArtifactVaultService implements ArtifactVaultPort {
   resolveBasePaths(scope: ArtifactScope) {
     if (scope.role === "member") {
@@ -149,20 +272,16 @@ class ArtifactVaultService implements ArtifactVaultPort {
     localTempFilePath: string
   ): Promise<{ uploadKey: string; reportJsonKey: string }> {
     const paths = this.resolveBasePaths(scope);
+    const expectedKind: "apk" | "ipa" =
+      scope.role === "guest"
+        ? scope.fileType === "ipa" || (scope.filename || "").toLowerCase().endsWith(".ipa")
+          ? "ipa"
+          : "apk"
+        : scope.filename.toLowerCase().endsWith(".ipa")
+          ? "ipa"
+          : "apk";
     try {
-      // Validate magic bytes for ZIP/APK/IPA (0x50 0x4B 0x03 0x04)
-      const fd = await fs.promises.open(localTempFilePath, "r");
-      const header = Buffer.alloc(4);
-      await fd.read(header, 0, 4, 0);
-      await fd.close();
-      if (
-        header[0] !== 0x50 ||
-        header[1] !== 0x4b ||
-        header[2] !== 0x03 ||
-        header[3] !== 0x04
-      ) {
-        throw new InvalidBinaryError();
-      }
+      await validateMobilePackageArchive(localTempFilePath, expectedKind);
 
       await putFile(paths.uploadKey, localTempFilePath);
       return { uploadKey: paths.uploadKey, reportJsonKey: paths.reportJsonKey };

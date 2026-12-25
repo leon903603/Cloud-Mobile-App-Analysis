@@ -94,6 +94,15 @@ function App() {
 
   const handleLogout = async () => {
     try {
+      const token = await user?.getIdToken().catch(() => null);
+      if (token) {
+        await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/auth/logout`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }).catch(() => {});
+      }
       await auth.signOut();
     } finally {
       setAuthMode("auth");

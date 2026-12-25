@@ -69,11 +69,35 @@ async function runGuestE2ETest() {
     console.log("✓ Phase 1: POST /guest/create-job created job successfully");
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Phase 2: Upload Binary (with valid ZIP PK\x03\x04 magic bytes)
+    // Phase 2: Upload Binary (structurally valid minimal APK ZIP archive)
     // ─────────────────────────────────────────────────────────────────────────
-    // APK/ZIP magic header: 0x50, 0x4B, 0x03, 0x04
-    const validZipHeader = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00]);
-    const blob = new Blob([validZipHeader, Buffer.from("dummy-apk-data-for-e2e-test")]);
+    const manifestName = Buffer.from("AndroidManifest.xml", "utf8");
+    const manifestData = Buffer.from("<manifest/>", "utf8");
+    const localHeader = Buffer.alloc(30 + manifestName.length + manifestData.length);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt32LE(manifestData.length, 18);
+    localHeader.writeUInt32LE(manifestData.length, 22);
+    localHeader.writeUInt16LE(manifestName.length, 26);
+    manifestName.copy(localHeader, 30);
+    manifestData.copy(localHeader, 30 + manifestName.length);
+    const cdHeader = Buffer.alloc(46 + manifestName.length);
+    cdHeader.writeUInt32LE(0x02014b50, 0);
+    cdHeader.writeUInt16LE(20, 4);
+    cdHeader.writeUInt16LE(20, 6);
+    cdHeader.writeUInt32LE(manifestData.length, 20);
+    cdHeader.writeUInt32LE(manifestData.length, 24);
+    cdHeader.writeUInt16LE(manifestName.length, 28);
+    cdHeader.writeUInt32LE(0, 42);
+    manifestName.copy(cdHeader, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdHeader.length, 12);
+    eocd.writeUInt32LE(localHeader.length, 16);
+    const minimalApkBuf = Buffer.concat([localHeader, cdHeader, eocd]);
+    const blob = new Blob([minimalApkBuf]);
 
     const formData = new FormData();
     formData.append("file", blob, "e2e-sample.apk");

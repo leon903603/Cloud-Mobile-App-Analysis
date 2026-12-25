@@ -14,6 +14,7 @@ import rateLimit from "express-rate-limit";
 import multer from "multer";
 import fs from "fs";
 import os from "os";
+import crypto from "crypto";
 import cors from "cors";
 import { FileMeta, FileMetaRow } from "./models/FileMeta";
 import {
@@ -56,6 +57,25 @@ const db = getFirestore();
 
 interface AuthRequest extends Request {
   user?: { uid: string; email?: string };
+  rawToken?: string;
+}
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const VALID_ANALYSIS_TYPES = new Set(["static", "dynamic"]);
+const VALID_FILE_TYPES = new Set(["apk", "ipa"]);
+
+// In-memory revocation set used strictly in NODE_ENV === "test" to verify
+// server-side logout revocation without requiring live Firebase Auth calls.
+const revokedTestTokens = new Set<string>();
+
+function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+    stream.on("error", reject);
+  });
 }
 
 const verifyToken = async (req: AuthRequest, res: Response, next: NextFunction) => {
@@ -69,19 +89,25 @@ const verifyToken = async (req: AuthRequest, res: Response, next: NextFunction) 
   }
 
   if (process.env.NODE_ENV === "test" && token.startsWith("test-token-")) {
+    if (revokedTestTokens.has(token)) {
+      return res.status(401).json({ error: "Token revoked" });
+    }
     const uid = token.replace("test-token-", "");
     req.user = { uid, email: `${uid}@example.com` };
+    req.rawToken = token;
     return next();
   }
 
   try {
-    const decoded = await getAuth().verifyIdToken(token);
+    // Pass checkRevoked=true so tokens revoked via /api/auth/logout are rejected immediately.
+    const decoded = await getAuth().verifyIdToken(token, true);
     console.log("Token verified for uid:", decoded.uid);
     if (!decoded.email_verified) {
       console.log("Rejected: email not verified for uid:", decoded.uid);
       return res.status(403).json({ error: "email_not_verified" });
     }
     req.user = { uid: decoded.uid, email: decoded.email };
+    req.rawToken = token;
     next();
   } catch (err) {
     console.error("Token verification failed:", err);
@@ -417,8 +443,25 @@ app.post("/upload", heavyActionLimiter, verifyToken, requireCredits, upload.sing
   if (!req.user) return res.status(401).json({ message: "Unauthorized" });
 
   const file = req.file;
-  const { type, hash } = req.body;
-  if (!file || !type || !hash) return res.status(400).json({ message: "Missing fields" });
+  const { type, hash: clientHash, fileType } = req.body;
+  if (!file || !type) {
+    if (file?.path) await fs.promises.unlink(file.path).catch(() => {});
+    return res.status(400).json({ message: "Missing fields" });
+  }
+
+  // Strict allowlist validation for analysis type and optional fileType
+  if (typeof type !== "string" || !VALID_ANALYSIS_TYPES.has(type)) {
+    if (file.path) await fs.promises.unlink(file.path).catch(() => {});
+    return res.status(400).json({ error: "invalid_analysis_type", message: "Invalid analysis type" });
+  }
+  if (fileType !== undefined && (typeof fileType !== "string" || !VALID_FILE_TYPES.has(fileType))) {
+    if (file.path) await fs.promises.unlink(file.path).catch(() => {});
+    return res.status(400).json({ error: "invalid_file_type", message: "Invalid file type" });
+  }
+  if (clientHash !== undefined && (typeof clientHash !== "string" || !SHA256_HEX_RE.test(clientHash))) {
+    if (file.path) await fs.promises.unlink(file.path).catch(() => {});
+    return res.status(400).json({ error: "invalid_hash", message: "Invalid hash format: expected 64-character SHA-256 hex" });
+  }
 
   // Q4: Verify Turnstile Token for member uploads (graceful if secret not set)
   const turnstileToken = (req.headers["x-turnstile-token"] as string) || req.body?.turnstileToken;
@@ -437,8 +480,29 @@ app.post("/upload", heavyActionLimiter, verifyToken, requireCredits, upload.sing
     return res.status(401).json({ message: "User not found" });
   }
 
+  // Compute authoritative SHA-256 hash on the server from the actual uploaded binary
+  const hash = await computeFileSha256(file.path);
+  if (clientHash && clientHash.toLowerCase() !== hash) {
+    if (file.path) await fs.promises.unlink(file.path).catch(() => {});
+    return res.status(400).json({
+      error: "hash_mismatch",
+      message: "Provided hash does not match uploaded file content",
+    });
+  }
+
+  // Enforce duplicate guard server-side even if /check-hash was bypassed
+  const existingSame = FileMeta.findOne({ hash, user: user.id, analysisType: type });
+  if (existingSame) {
+    if (file.path) await fs.promises.unlink(file.path).catch(() => {});
+    return res.status(409).json({
+      error: "duplicate_upload",
+      message: "File with same hash and analysis type already exists",
+    });
+  }
+
   // Generate unique S3 keys per user + hash and ingest binary via ArtifactVault
-  const sanitizedFilename = file.originalname.replace(/\s+/g, "_"); // optional: sanitize spaces
+  const baseFilename = path.basename(file.originalname);
+  const sanitizedFilename = baseFilename.replace(/\s+/g, "_"); // optional: sanitize spaces
   let filePath: string;
   let reportPath: string;
   try {
@@ -447,7 +511,7 @@ app.post("/upload", heavyActionLimiter, verifyToken, requireCredits, upload.sing
         role: "member",
         uid: String(user.id),
         hash,
-        analysisType: type,
+        analysisType: type as "static" | "dynamic",
         filename: sanitizedFilename,
       },
       file.path
@@ -467,13 +531,13 @@ app.post("/upload", heavyActionLimiter, verifyToken, requireCredits, upload.sing
     role: "member",
     uid: String(user.id),
     hash,
-    analysisType: type,
+    analysisType: type as "static" | "dynamic",
     filename: sanitizedFilename,
   });
 
   const meta = FileMeta.create({
     user: user.id, // <-- associate file with user
-    filename: file.originalname,
+    filename: baseFilename,
     analysisType: type,
     filePath,
     reportPath,
@@ -586,10 +650,18 @@ app.post("/check-hash", generalApiLimiter, verifyToken, async (req: AuthRequest,
     return res.status(401).json({ error: "Unauthorized" });
   }
 
-  const { hash, analysisType } = req.body;
-  if (!hash || !analysisType) {
+  const { hash: rawHash, analysisType } = req.body;
+  if (!rawHash || !analysisType) {
     return res.status(400).json({ error: "Missing hash or analysis type field" });
   }
+  if (typeof rawHash !== "string" || !SHA256_HEX_RE.test(rawHash)) {
+    return res.status(400).json({ error: "Invalid hash format: expected 64-character SHA-256 hex" });
+  }
+  if (typeof analysisType !== "string" || !VALID_ANALYSIS_TYPES.has(analysisType)) {
+    return res.status(400).json({ error: "Invalid analysis type" });
+  }
+  const validatedAnalysisType = analysisType as "static" | "dynamic";
+  const hash = rawHash.toLowerCase();
 
   try {
     const user = User.findById(req.user.uid);
@@ -625,7 +697,7 @@ app.post("/check-hash", generalApiLimiter, verifyToken, async (req: AuthRequest,
         role: "member",
         uid: String(user.id),
         hash,
-        analysisType,
+        analysisType: validatedAnalysisType,
         filename: file.filename,
       });
 
@@ -923,6 +995,21 @@ app.patch("/retry", heavyActionLimiter, verifyToken, async (req: AuthRequest, re
   } catch (err) {
     console.error("Retry error:", err);
     res.status(500).json({ error: "Failed to reset file status" });
+  }
+});
+
+app.post("/api/auth/logout", generalApiLimiter, verifyToken, async (req: AuthRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+  try {
+    if (process.env.NODE_ENV === "test" && req.rawToken?.startsWith("test-token-")) {
+      revokedTestTokens.add(req.rawToken);
+    } else {
+      await getAuth().revokeRefreshTokens(req.user.uid);
+    }
+    return res.json({ ok: true, message: "Logged out" });
+  } catch (err) {
+    console.error("Logout revocation error:", err);
+    return res.status(500).json({ error: "Failed to revoke session" });
   }
 });
 
