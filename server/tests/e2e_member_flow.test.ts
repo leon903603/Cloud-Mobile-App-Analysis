@@ -118,8 +118,34 @@ async function runMemberE2ETest() {
     // Phase 4: Binary Upload via POST /upload with Active Credit
     // ─────────────────────────────────────────────────────────────────────────
     const crypto = await import("node:crypto");
-    const fileHash = crypto.createHash("sha256").update("member-sample-" + Date.now()).digest("hex");
-    const blob2 = new Blob([validZipHeader, Buffer.from("dummy-member-apk-bytes-2")]);
+    const manifestName = Buffer.from("AndroidManifest.xml", "utf8");
+    const manifestData = Buffer.from("<manifest package='e2e." + Date.now() + "'/>", "utf8");
+    const localHeader = Buffer.alloc(30 + manifestName.length + manifestData.length);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt32LE(manifestData.length, 18);
+    localHeader.writeUInt32LE(manifestData.length, 22);
+    localHeader.writeUInt16LE(manifestName.length, 26);
+    manifestName.copy(localHeader, 30);
+    manifestData.copy(localHeader, 30 + manifestName.length);
+    const cdHeader = Buffer.alloc(46 + manifestName.length);
+    cdHeader.writeUInt32LE(0x02014b50, 0);
+    cdHeader.writeUInt16LE(20, 4);
+    cdHeader.writeUInt16LE(20, 6);
+    cdHeader.writeUInt32LE(manifestData.length, 20);
+    cdHeader.writeUInt32LE(manifestData.length, 24);
+    cdHeader.writeUInt16LE(manifestName.length, 28);
+    cdHeader.writeUInt32LE(0, 42);
+    manifestName.copy(cdHeader, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdHeader.length, 12);
+    eocd.writeUInt32LE(localHeader.length, 16);
+    const minimalApkBuf = Buffer.concat([localHeader, cdHeader, eocd]);
+    const fileHash = crypto.createHash("sha256").update(minimalApkBuf).digest("hex");
+    const blob2 = new Blob([minimalApkBuf]);
 
     const uploadFormData = new FormData();
     uploadFormData.append("file", blob2, "member-sample.apk");

@@ -19,7 +19,7 @@ const friendlyAuthError = (err: any, mode: "login" | "register"): string => {
     case "auth/invalid-credential":
       return "Invalid email or password.";
     case "auth/email-already-in-use":
-      return "An account with this email already exists.";
+      return "Unable to complete registration. Please check your details or try signing in.";
     case "auth/weak-password":
       return "Password should be at least 6 characters.";
     case "auth/too-many-requests":
